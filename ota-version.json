@@ -1,6 +1,16 @@
 {
-  "version": "10.26.04",
-  "buildId": "10.26.04-20261211140758-v6",
-  "zipFile": "PocketLeads-latest.zip?v=10.26.04-20261211140758-v6",
-  "updatedAt": "2026-12-11T14:07:58.560698Z"
+  "version": "10.26.06",
+  "versionCode": 209,
+  "channel": "live",
+  "buildId": "10.26.06-20261211-commercial-final",
+  "minApkVersion": "1.0.0",
+  "mandatory": true,
+  "zipFile": "PocketLeads-latest.zip?v=10.26.06-20261211-commercial-final",
+  "zipUrl": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.06-20261211-commercial-final",
+  "url": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.06-20261211-commercial-final",
+  "sha256": "9eab7a50790f6b4ba8b13dd934d7ba92eaea868f4e94118a2bd7ed1464c5b6d8",
+  "sizeBytes": 2275093,
+  "updatedAt": "2026-12-11T14:40:00Z",
+  "releasedAt": "2026-12-11T14:40:00Z",
+  "releaseNotes": "v10.26.06 FINAL: Event-Driven Instant Sync (Sheet/SuperAdmin/Partner -> Silent FCM Push + APK Resume Sync, 90% less polling) + Option B Edge Turbo Email/Social Enricher + 1-Click Beta->Live + Defender Clean APK."
 }
