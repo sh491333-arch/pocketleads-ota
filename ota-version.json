@@ -1,6 +1,16 @@
 {
-  "version": "10.26.07",
-  "buildId": "10.26.07-20261211163735-v6",
-  "zipFile": "PocketLeads-latest.zip?v=10.26.07-20261211163735-v6",
-  "updatedAt": "2026-12-11T16:37:35.525427Z"
+  "version": "10.26.08",
+  "versionCode": 211,
+  "channel": "live",
+  "buildId": "10.26.08-20261211-commercial-r12",
+  "minApkVersion": "1.0.0",
+  "mandatory": true,
+  "zipFile": "PocketLeads-latest.zip?v=10.26.08-20261211-commercial-r12",
+  "zipUrl": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.08-20261211-commercial-r12",
+  "url": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.08-20261211-commercial-r12",
+  "sha256": "70330d1b864975955466a16af3b06ff5052b300db3d5481f005718ccdc438a4c",
+  "sizeBytes": 2276618,
+  "updatedAt": "2026-12-11T17:00:00Z",
+  "releasedAt": "2026-12-11T17:00:00Z",
+  "releaseNotes": "v10.26.08: Super Admin OTA Delivery Mode (Silent Auto vs Update Popup with Later) + Live Promote Timer & Status + GitHub Live OTA QC Fix."
 }
