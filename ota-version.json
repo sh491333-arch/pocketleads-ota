@@ -1,10 +1,15 @@
 {
   "version": "10.26.00",
-  "versionCode": 203,
-  "buildId": "10.26.00-20261210-commercial-r5",
-  "zipFile": "PocketLeads-latest.zip",
-  "sha256": "7252065ca5030f967557c60262203853a57f7a8a4e9eb54e91b2e43f91bb25e4",
+  "versionCode": 159,
+  "buildId": "10.26.00-20261211041133-v49",
+  "minApkVersion": "1.0.0",
+  "mandatory": true,
+  "zipFile": "PocketLeads-latest.zip?v=10.26.00-20261211041133-v49",
+  "zipUrl": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.00-20261211041133-v49",
+  "url": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.00-20261211041133-v49",
+  "sha256": "bb75e496f4f314d59ad5704016659cf6d97a0fa11721e534a0d5e139d407a7de",
   "sizeBytes": 2273300,
-  "notes": "v10.26.00-commercial: Part 1 Group 1A+1B hardened \u2014 144-pincode exact Resume fix (0 duplicate API calls), Android ExtractionForegroundService, strict data isolation (no Admin Sheet/Ticket lead backups), Electron contextIsolation, multi-plan & Partner Razorpay webhook + expiry alerts, WhatsApp landline skip & Safe-Mode jitter, PF-01 pincode dedup, /health diagnostics, and optional D1 atomic credit ledger.",
-  "channel": "live"
+  "updatedAt": "2026-12-11T04:11:33Z",
+  "releasedAt": "2026-12-11T04:11:33Z",
+  "releaseNotes": "v10.26.00: Cloudflare Edge Proxy + 40-User Concurrency Shield + Zero-Sheet-Read RAM Cache."
 }
