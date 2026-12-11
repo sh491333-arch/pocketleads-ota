@@ -1,0 +1,123 @@
+name: Auto-Deploy Cloudflare Worker & Secrets
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'cloudflare/cloudflare_worker.js'
+      - 'cloudflare/wrangler.toml'
+      - 'cloudflare/d1_schema.sql'
+  workflow_dispatch:
+    inputs:
+      apply_d1_schema:
+        description: 'Run d1_schema.sql on pocketleads-db? (only if D1 DB is created)'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+jobs:
+  deploy-worker:
+    name: Deploy PocketLeads Cloudflare Worker
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloudflare
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Validate Cloudflare API Secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::Missing CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID in GitHub Repo Settings -> Secrets!"
+            exit 1
+          fi
+
+      - name: Syntax Check cloudflare_worker.js
+        run: |
+          cp cloudflare_worker.js /tmp/cw_check.mjs
+          node --check /tmp/cw_check.mjs
+          rm -f /tmp/cw_check.mjs
+
+      - name: Prepare wrangler.toml (Auto-Bind PL_KV & Optional D1)
+        env:
+          PL_KV_NAMESPACE_ID: ${{ secrets.PL_KV_NAMESPACE_ID }}
+          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
+        run: |
+          python3 - << 'PY'
+          from pathlib import Path
+          import os
+          p = Path("wrangler.toml")
+          txt = p.read_text(encoding="utf-8")
+          kv_id = os.environ.get("PL_KV_NAMESPACE_ID", "").strip()
+          d1_id = os.environ.get("D1_DATABASE_ID", "").strip()
+          if kv_id:
+              txt = txt.replace("REPLACE_WITH_YOUR_PL_KV_NAMESPACE_ID", kv_id)
+          else:
+              # Remove placeholder kv_namespaces block so deploy does not fail if PL_KV_NAMESPACE_ID is not yet set
+              txt = txt.replace('[[kv_namespaces]]\nbinding = "PL_KV"\nid = "REPLACE_WITH_YOUR_PL_KV_NAMESPACE_ID"', '# PL_KV_NAMESPACE_ID secret not set yet')
+          if d1_id:
+              txt += f'\n[[d1_databases]]\nbinding = "DB"\ndatabase_name = "pocketleads-db"\ndatabase_id = "{d1_id}"\n'
+          p.write_text(txt, encoding="utf-8")
+          print("Prepared wrangler.toml successfully.")
+          PY
+
+      - name: Deploy Worker & Cron Trigger to Cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@3 deploy
+
+      - name: Auto-Sync Encrypted Secrets to Cloudflare Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_EDGE_SECRET: ${{ secrets.CF_EDGE_SECRET }}
+          RAZORPAY_WEBHOOK_SECRET: ${{ secrets.RAZORPAY_WEBHOOK_SECRET }}
+          FCM_SERVICE_ACCOUNT_JSON: ${{ secrets.FCM_SERVICE_ACCOUNT_JSON }}
+          SUPER_ADMIN_PHONE: ${{ secrets.SUPER_ADMIN_PHONE }}
+          SUPER_ADMIN_PIN: ${{ secrets.SUPER_ADMIN_PIN }}
+        run: |
+          push_secret() {
+            local name="$1"
+            local val="$2"
+            if [ -n "$val" ]; then
+              printf '%s' "$val" | npx --yes wrangler@3 secret put "$name"
+              echo "Synced secret: $name"
+            else
+              echo "Skipped (not set in GitHub Secrets): $name"
+            fi
+          }
+          push_secret "CF_EDGE_SECRET" "$CF_EDGE_SECRET"
+          push_secret "RAZORPAY_WEBHOOK_SECRET" "$RAZORPAY_WEBHOOK_SECRET"
+          push_secret "FCM_SERVICE_ACCOUNT_JSON" "$FCM_SERVICE_ACCOUNT_JSON"
+          push_secret "SUPER_ADMIN_PHONE" "$SUPER_ADMIN_PHONE"
+          push_secret "SUPER_ADMIN_PIN" "$SUPER_ADMIN_PIN"
+
+      - name: Optional — Apply D1 Database Schema
+        if: ${{ github.event.inputs.apply_d1_schema == 'true' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@3 d1 execute pocketleads-db --remote --file=d1_schema.sql
+
+      - name: Live /health Verification Check
+        if: ${{ secrets.CF_WORKER_URL != '' && secrets.CF_EDGE_SECRET != '' }}
+        env:
+          CF_WORKER_URL: ${{ secrets.CF_WORKER_URL }}
+          CF_EDGE_SECRET: ${{ secrets.CF_EDGE_SECRET }}
+        run: |
+          curl -fsSL -H "X-Edge-Secret: $CF_EDGE_SECRET" "${CF_WORKER_URL%/}/health"
+          echo ""
