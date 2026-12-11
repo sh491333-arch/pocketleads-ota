@@ -1,15 +1,6 @@
 {
   "version": "10.26.00",
-  "versionCode": 159,
-  "buildId": "10.26.00-20261211041133-v49",
-  "minApkVersion": "1.0.0",
-  "mandatory": true,
-  "zipFile": "PocketLeads-latest.zip?v=10.26.00-20261211041133-v49",
-  "zipUrl": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.00-20261211041133-v49",
-  "url": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.00-20261211041133-v49",
-  "sha256": "bb75e496f4f314d59ad5704016659cf6d97a0fa11721e534a0d5e139d407a7de",
-  "sizeBytes": 2273300,
-  "updatedAt": "2026-12-11T04:11:33Z",
-  "releasedAt": "2026-12-11T04:11:33Z",
-  "releaseNotes": "v10.26.00: Cloudflare Edge Proxy + 40-User Concurrency Shield + Zero-Sheet-Read RAM Cache."
+  "buildId": "10.26.00-20261211041150-v6",
+  "zipFile": "PocketLeads-latest.zip?v=10.26.00-20261211041150-v6",
+  "updatedAt": "2026-12-11T04:11:50.359734Z"
 }
