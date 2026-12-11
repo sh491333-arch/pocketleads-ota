@@ -1,16 +1,6 @@
 {
   "version": "10.26.07",
-  "versionCode": 210,
-  "channel": "live",
-  "buildId": "10.26.07-20261211-commercial-r11",
-  "minApkVersion": "1.0.0",
-  "mandatory": true,
-  "zipFile": "PocketLeads-latest.zip?v=10.26.07-20261211-commercial-r11",
-  "zipUrl": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.07-20261211-commercial-r11",
-  "url": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.07-20261211-commercial-r11",
-  "sha256": "035062732dbdd8a80ece494ed43c6ccde78096c938f7f9f74c38ce8a7099c382",
-  "sizeBytes": 2275441,
-  "updatedAt": "2026-12-11T15:45:00Z",
-  "releasedAt": "2026-12-11T15:45:00Z",
-  "releaseNotes": "v10.26.07: Fixed Business Category Overlap (+More toggle) + Faster Real-Time 5x4 Email/Social Streaming with Footer & cfemail Decoding + Play Protect Clean Manifest + QC Beta Fallback."
+  "buildId": "10.26.07-20261211162815-v6",
+  "zipFile": "PocketLeads-latest.zip?v=10.26.07-20261211162815-v6",
+  "updatedAt": "2026-12-11T16:28:15.797211Z"
 }
