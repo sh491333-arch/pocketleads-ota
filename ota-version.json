@@ -1,16 +1,15 @@
 {
   "version": "10.26.06",
-  "versionCode": 209,
-  "channel": "live",
-  "buildId": "10.26.06-20261211-commercial-final",
+  "versionCode": 159,
+  "buildId": "10.26.06-20261211144944-v49",
   "minApkVersion": "1.0.0",
   "mandatory": true,
-  "zipFile": "PocketLeads-latest.zip?v=10.26.06-20261211-commercial-final",
-  "zipUrl": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.06-20261211-commercial-final",
-  "url": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.06-20261211-commercial-final",
-  "sha256": "9eab7a50790f6b4ba8b13dd934d7ba92eaea868f4e94118a2bd7ed1464c5b6d8",
+  "zipFile": "PocketLeads-latest.zip?v=10.26.06-20261211144944-v49",
+  "zipUrl": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.06-20261211144944-v49",
+  "url": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.06-20261211144944-v49",
+  "sha256": "684239d876ab5782f5a660a7e0c28ddddf1de055f27682e6d187886c565ee562",
   "sizeBytes": 2275093,
-  "updatedAt": "2026-12-11T14:40:00Z",
-  "releasedAt": "2026-12-11T14:40:00Z",
-  "releaseNotes": "v10.26.06 FINAL: Event-Driven Instant Sync (Sheet/SuperAdmin/Partner -> Silent FCM Push + APK Resume Sync, 90% less polling) + Option B Edge Turbo Email/Social Enricher + 1-Click Beta->Live + Defender Clean APK."
+  "updatedAt": "2026-12-11T14:49:44Z",
+  "releasedAt": "2026-12-11T14:49:44Z",
+  "releaseNotes": "v10.26.06: Cloudflare Edge Proxy + 40-User Concurrency Shield + Zero-Sheet-Read RAM Cache."
 }
