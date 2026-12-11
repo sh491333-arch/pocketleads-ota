@@ -1,6 +1,25 @@
 {
   "version": "10.26.07",
-  "buildId": "10.26.07-20261211162815-v6",
-  "zipFile": "PocketLeads-latest.zip?v=10.26.07-20261211162815-v6",
-  "updatedAt": "2026-12-11T16:28:15.797211Z"
+  "versionCode": 210,
+  "channel": "live",
+  "buildId": "10.26.07-20261211163722-v49",
+  "minApkVersion": "1.0.0",
+  "mandatory": true,
+  "zipFile": "PocketLeads-latest.zip?v=10.26.07-20261211163722-v49",
+  "zipUrl": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.07-20261211163722-v49",
+  "url": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.07-20261211163722-v49",
+  "sha256": "f83e6ae0e4d5027c30b52f2bf41b85d87f1fe108d56cc486e5cfafa89a8371a5",
+  "sizeBytes": 2274349,
+  "updatedAt": "2026-12-11T16:37:22Z",
+  "releasedAt": "2026-12-11T16:37:22Z",
+  "releaseNotes": "v10.26.07 (LIVE): SHA-256 Verified OTA + Auto-Rollback + Persistent Edge KV.",
+  "qc": {
+    "releaseKeystoreSigned": true,
+    "firebaseGoogleServices": true,
+    "driveSyncConfigured": true,
+    "splitPincodes": true,
+    "desktopAsarLocked": true,
+    "e2eSmokeGate": true,
+    "builtAt": "2026-12-11T16:37:22Z"
+  }
 }
