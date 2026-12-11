@@ -1,6 +1,16 @@
 {
-  "version": "10.26.02",
-  "buildId": "10.26.02-20261211063018-v6",
-  "zipFile": "PocketLeads-latest.zip?v=10.26.02-20261211063018-v6",
-  "updatedAt": "2026-12-11T06:30:18.325935Z"
+  "version": "10.26.03",
+  "versionCode": 206,
+  "channel": "live",
+  "buildId": "10.26.03-20261211-commercial-r8",
+  "minApkVersion": "1.0.0",
+  "mandatory": true,
+  "zipFile": "PocketLeads-latest.zip?v=10.26.03-20261211-commercial-r8",
+  "zipUrl": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.03-20261211-commercial-r8",
+  "url": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.03-20261211-commercial-r8",
+  "sha256": "d8738e7b651b6e314a15536d9e7053fd49b757c9e3cc25f8f7163301e73e4033",
+  "sizeBytes": 2275489,
+  "updatedAt": "2026-12-11T06:40:00Z",
+  "releasedAt": "2026-12-11T06:40:00Z",
+  "releaseNotes": "v10.26.03: 1-Click Beta->Live Release Control in Super Admin + Emergency Browser Backup (/health-ui) + Auto-Beta on GitHub Push."
 }
