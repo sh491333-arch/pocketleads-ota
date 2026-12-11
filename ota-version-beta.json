@@ -1,0 +1,10 @@
+{
+  "version": "10.26.00",
+  "versionCode": 203,
+  "buildId": "10.26.00-20261210-commercial-r5",
+  "zipFile": "PocketLeads-beta.zip",
+  "sha256": "7252065ca5030f967557c60262203853a57f7a8a4e9eb54e91b2e43f91bb25e4",
+  "sizeBytes": 2273300,
+  "notes": "v10.26.00-commercial: Part 1 Group 1A+1B hardened \u2014 144-pincode exact Resume fix (0 duplicate API calls), Android ExtractionForegroundService, strict data isolation (no Admin Sheet/Ticket lead backups), Electron contextIsolation, multi-plan & Partner Razorpay webhook + expiry alerts, WhatsApp landline skip & Safe-Mode jitter, PF-01 pincode dedup, /health diagnostics, and optional D1 atomic credit ledger.",
+  "channel": "beta"
+}

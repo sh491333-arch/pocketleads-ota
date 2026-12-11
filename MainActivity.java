@@ -66,6 +66,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -165,6 +166,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        verifyOtaBootHealthOnStartup();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         rootLayout = new FrameLayout(this);
@@ -265,7 +267,7 @@ public class MainActivity extends Activity {
                 body.put("fcmToken", token.trim());
                 body.put("platform", "android");
                 body.put("permStatus", "granted");
-                body.put("appVersion", "10.25.03");
+                body.put("appVersion", "10.25.16");
                 java.net.HttpURLConnection conn = (java.net.HttpURLConnection) new java.net.URL("https://pocketleads-edge.samimn7890.workers.dev/exec").openConnection();
                 conn.setRequestMethod("POST");
                 conn.setConnectTimeout(6000);
@@ -634,82 +636,88 @@ public class MainActivity extends Activity {
             try {
                 SharedPreferences prefs = getSharedPreferences("pocketleads_ota", Context.MODE_PRIVATE);
                 String baseUrl = resolveBaseOtaUrl();
+                String otaChannel = "beta".equalsIgnoreCase(prefs.getString("ota_channel", "live")) ? "beta" : "live";
+                String metaFileName = "beta".equals(otaChannel) ? "ota-version-beta.json" : "ota-version.json";
+                String zipFileName = "beta".equals(otaChannel) ? "PocketLeads-beta.zip" : "PocketLeads-latest.zip";
 
                 String remoteBuildId = "";
                 String remoteVersion = "";
+                String expectedSha256 = "";
                 String zipUrl = "";
 
-                // 0. Primary 4G-Safe Check: Cloudflare India-Edge OTA Proxy (zero GitHub rate limit, never blocked on Jio/Airtel 4G!)
+                // 0. Primary 4G-Safe Check: Cloudflare India-Edge 2-Channel OTA Proxy (live / beta)
                 try {
-                    String edgeOtaUrl = "https://pocketleads-edge.samimn7890.workers.dev/exec?action=otaversion&t=" + System.currentTimeMillis();
+                    String edgeOtaUrl = "https://pocketleads-edge.samimn7890.workers.dev/exec?action=otaversion&channel=" + otaChannel + "&t=" + System.currentTimeMillis();
                     byte[] edgeBytes = downloadUrlBytes(edgeOtaUrl, 12000);
                     if (edgeBytes != null && edgeBytes.length > 10) {
                         JSONObject eMeta = new JSONObject(new String(edgeBytes, StandardCharsets.UTF_8));
                         String eVer = eMeta.optString("version", "").trim();
                         String eBid = eMeta.optString("buildId", "").trim();
+                        String eSha = eMeta.optString("sha256", "").trim().toLowerCase();
                         String eZip = eMeta.optString("proxyZipUrl", "").trim();
                         if (!eVer.isEmpty() || !eBid.isEmpty()) {
                             remoteVersion = eVer;
-                            remoteBuildId = (eVer + "|" + eBid).trim();
-                            zipUrl = !eZip.isEmpty() ? eZip : ("https://pocketleads-edge.samimn7890.workers.dev/exec?action=otazip&v=" + Uri.encode(remoteBuildId));
+                            expectedSha256 = eSha;
+                            remoteBuildId = (otaChannel + "|" + eVer + "|" + eBid).trim();
+                            zipUrl = !eZip.isEmpty() ? eZip : ("https://pocketleads-edge.samimn7890.workers.dev/exec?action=otazip&channel=" + otaChannel + "&v=" + Uri.encode(remoteBuildId));
                         }
                     }
                 } catch (Exception ignored) {}
 
-                // 1. Secondary Fallback: Query GitHub Contents API if Edge proxy didn't respond
-                if (remoteBuildId.isEmpty() && baseUrl.contains("raw.githubusercontent.com/")) {
+                // 1. Secondary Fallback: Check channel manifest (`ota-version.json` or `ota-version-beta.json`)
+                if (remoteBuildId.isEmpty()) {
                     try {
-                        String afterHost = baseUrl.substring(baseUrl.indexOf("raw.githubusercontent.com/") + "raw.githubusercontent.com/".length());
-                        String[] parts = afterHost.split("/");
-                        if (parts.length >= 3) {
-                            String owner = parts[0];
-                            String repo = parts[1];
-                            String branch = parts[2];
-                            String ghApiUrl = "https://api.github.com/repos/" + owner + "/" + repo
-                                    + "/contents/PocketLeads-latest.zip?ref=" + branch + "&t=" + System.currentTimeMillis();
-                            byte[] ghBytes = downloadUrlBytes(ghApiUrl, 10000);
-                            if (ghBytes != null) {
-                                JSONObject ghJson = new JSONObject(new String(ghBytes, StandardCharsets.UTF_8));
-                                String sha = ghJson.optString("sha", "").trim();
-                                String dlUrl = ghJson.optString("download_url", "").trim();
-                                if (!sha.isEmpty()) {
-                                    remoteBuildId = "sha-" + sha;
-                                    zipUrl = (!dlUrl.isEmpty() ? dlUrl : (baseUrl + "/PocketLeads-latest.zip")) + "?v=" + sha;
+                        String versionUrl = baseUrl + "/" + metaFileName + "?t=" + System.currentTimeMillis();
+                        byte[] metaBytes = downloadUrlBytes(versionUrl, 10000);
+                        if (metaBytes != null) {
+                            JSONObject meta = new JSONObject(new String(metaBytes, StandardCharsets.UTF_8));
+                            String rawBid = meta.optString("buildId", meta.optString("version", "")).trim();
+                            remoteVersion = meta.optString("version", "").trim();
+                            expectedSha256 = meta.optString("sha256", "").trim().toLowerCase();
+                            if (!rawBid.isEmpty()) {
+                                remoteBuildId = (otaChannel + "|" + remoteVersion + "|" + rawBid).trim();
+                                String zName = meta.optString("zipFile", zipFileName).trim();
+                                zipUrl = zName.startsWith("http") ? zName : (baseUrl + "/" + zName.replaceFirst("^/+", ""));
+                                if (!zipUrl.contains("?")) {
+                                    zipUrl = zipUrl + "?v=" + Uri.encode(rawBid) + "&t=" + System.currentTimeMillis();
                                 }
                             }
                         }
                     } catch (Exception ignored) {}
                 }
 
-                // 2. Fallback / Supplement: Also check `ota-version.json`
-                if (remoteBuildId.isEmpty()) {
-                    String versionUrl = baseUrl + "/ota-version.json?t=" + System.currentTimeMillis();
-                    byte[] metaBytes = downloadUrlBytes(versionUrl, 10000);
-                    if (metaBytes != null) {
-                        JSONObject meta = new JSONObject(new String(metaBytes, StandardCharsets.UTF_8));
-                        remoteBuildId = meta.optString("buildId", meta.optString("version", "")).trim();
-                        remoteVersion = meta.optString("version", "").trim();
-                        String zipName = meta.optString("zipFile", "PocketLeads-latest.zip").trim();
-                        zipUrl = zipName.startsWith("http") ? zipName : (baseUrl + "/" + zipName.replaceFirst("^/+", ""));
-                        if (!zipUrl.contains("?")) {
-                            zipUrl = zipUrl + "?v=" + Uri.encode(remoteBuildId) + "&t=" + System.currentTimeMillis();
-                        }
-                    }
-                }
-
                 if (remoteBuildId.isEmpty() || zipUrl.isEmpty()) return;
 
+                // MANDATORY SHA-256 Checksum Policy: refuse any OTA without a valid 64-char hex SHA-256!
+                if (!expectedSha256.matches("^[a-f0-9]{64}$")) {
+                    prefs.edit().putString("last_ota_error", "Rejected OTA: missing or invalid SHA-256 checksum in manifest").apply();
+                    return;
+                }
+
+                // Never loop-install a build that previously failed boot verification & rolled back!
+                String blockedBuildId = prefs.getString("blocked_build_id", "");
+                if (!blockedBuildId.isEmpty() && remoteBuildId.equals(blockedBuildId)) {
+                    return;
+                }
+
                 String installedBuildId = prefs.getString("installed_build_id", "");
+                String installedSha256 = prefs.getString("installed_sha256", "");
                 File liveManifest = new File(getOtaLiveDir(), "manifest.json");
-                if (remoteBuildId.equals(installedBuildId) && liveManifest.exists()) {
-                    return; // Already on this exact ZIP!
+                if (remoteBuildId.equals(installedBuildId) && expectedSha256.equalsIgnoreCase(installedSha256) && liveManifest.exists()) {
+                    return; // Already on this exact verified buildId + SHA-256 ZIP!
                 }
 
                 byte[] zipBytes = downloadUrlBytes(zipUrl, 90000);
                 if (zipBytes == null || zipBytes.length < 1000) return;
 
+                // Strict SHA-256 Integrity Verification (rejects corrupted, partial, or tampered downloads!)
+                String actualSha256 = computeSha256Hex(zipBytes);
+                if (!expectedSha256.equalsIgnoreCase(actualSha256)) {
+                    prefs.edit().putString("last_ota_error", "SHA-256 mismatch: expected " + expectedSha256 + " got " + actualSha256).apply();
+                    return;
+                }
+
                 if (extractAndInstallOtaZip(zipBytes)) {
-                    // Read version from extracted manifest.json
                     try {
                         String mTxt = readExtensionText("manifest.json");
                         if (mTxt != null) {
@@ -718,10 +726,17 @@ public class MainActivity extends Activity {
                         }
                     } catch (Exception ignored) {}
 
-                    final String finalVer = remoteVersion.isEmpty() ? "Latest" : remoteVersion;
+                    final String finalVer = (remoteVersion.isEmpty() ? "Latest" : remoteVersion) + ("beta".equals(otaChannel) ? " [BETA]" : "");
+                    // 2-Phase Boot Verification: mark staged_unbooted=true (NOT pending_boot_verify yet!)
+                    // so closing the app before tapping "Restart" will NEVER falsely roll back or block a valid update!
                     prefs.edit()
+                            .putString("previous_build_id", installedBuildId)
                             .putString("installed_build_id", remoteBuildId)
                             .putString("installed_version", finalVer)
+                            .putString("installed_sha256", actualSha256)
+                            .putBoolean("ota_staged_unbooted", true)
+                            .putBoolean("ota_pending_boot_verify", false)
+                            .remove("last_ota_error")
                             .apply();
                     mainHandler.post(() -> showOtaUpdateReadyPill(finalVer));
                 }
@@ -765,6 +780,10 @@ public class MainActivity extends Activity {
                     if (otaReadyPillView != null && rootLayout != null) {
                         rootLayout.removeView(otaReadyPillView);
                         otaReadyPillView = null;
+                    }
+                    SharedPreferences p = getSharedPreferences("pocketleads_ota", Context.MODE_PRIVATE);
+                    if (p.getBoolean("ota_staged_unbooted", false)) {
+                        p.edit().putBoolean("ota_staged_unbooted", false).putBoolean("ota_pending_boot_verify", true).apply();
                     }
                     if (dashboardWebView != null) {
                         dashboardWebView.clearCache(true);
@@ -850,19 +869,103 @@ public class MainActivity extends Activity {
                 }
             }
 
-            File checkManifest = new File(stagingDir, "manifest.json");
-            if (!checkManifest.exists()) {
-                deleteRecursive(stagingDir);
-                return false;
+            // Validate critical entry files before touching live OTA directory
+            String[] requiredFiles = new String[]{"manifest.json", "views/index.html", "modules/shared-api.js", "config/runtime.js"};
+            for (String req : requiredFiles) {
+                File rf = new File(stagingDir, req);
+                if (!rf.exists() || rf.length() < 10) {
+                    deleteRecursive(stagingDir);
+                    return false;
+                }
             }
 
             File liveDir = getOtaLiveDir();
-            deleteRecursive(liveDir);
-            return stagingDir.renameTo(liveDir);
+            File backupDir = new File(getFilesDir(), "ota_extension_backup");
+            deleteRecursive(backupDir);
+
+            boolean hadBackup = false;
+            if (liveDir.exists()) {
+                hadBackup = liveDir.renameTo(backupDir);
+                if (!hadBackup) {
+                    deleteRecursive(stagingDir);
+                    return false;
+                }
+            }
+
+            if (!stagingDir.renameTo(liveDir)) {
+                // Atomic swap failed -> immediately roll back to backup!
+                deleteRecursive(liveDir);
+                if (hadBackup && backupDir.exists()) {
+                    backupDir.renameTo(liveDir);
+                }
+                deleteRecursive(stagingDir);
+                return false;
+            }
+            return true;
         } catch (Exception e) {
             deleteRecursive(stagingDir);
             return false;
         }
+    }
+
+    private String computeSha256Hex(byte[] data) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(data);
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                sb.append(String.format("%02x", b & 0xff));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private void verifyOtaBootHealthOnStartup() {
+        try {
+            SharedPreferences prefs = getSharedPreferences("pocketleads_ota", Context.MODE_PRIVATE);
+            if (prefs.getBoolean("ota_pending_boot_verify", false)) {
+                // Previous boot actually attempted this OTA and crashed before onPageFinished -> AUTO-ROLLBACK!
+                String badBuildId = prefs.getString("installed_build_id", "");
+                File liveDir = getOtaLiveDir();
+                File backupDir = new File(getFilesDir(), "ota_extension_backup");
+                deleteRecursive(liveDir);
+                String rollbackStatus = "rolled_back_to_bundled_apk";
+                if (backupDir.exists() && new File(backupDir, "manifest.json").exists()) {
+                    if (backupDir.renameTo(liveDir)) {
+                        rollbackStatus = "rolled_back_to_previous_ota";
+                    }
+                }
+                prefs.edit()
+                        .putBoolean("ota_pending_boot_verify", false)
+                        .putBoolean("ota_staged_unbooted", false)
+                        .putString("blocked_build_id", badBuildId)
+                        .putString("installed_build_id", prefs.getString("previous_build_id", ""))
+                        .putString("last_rollback_reason", rollbackStatus + " (" + badBuildId + ")")
+                        .apply();
+                return;
+            }
+            if (prefs.getBoolean("ota_staged_unbooted", false)) {
+                // First actual boot into the newly staged OTA -> arm crash-rollback guard now!
+                prefs.edit()
+                        .putBoolean("ota_staged_unbooted", false)
+                        .putBoolean("ota_pending_boot_verify", true)
+                        .apply();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void markOtaBootVerified() {
+        try {
+            SharedPreferences prefs = getSharedPreferences("pocketleads_ota", Context.MODE_PRIVATE);
+            if (prefs.getBoolean("ota_pending_boot_verify", false) || prefs.getBoolean("ota_staged_unbooted", false)) {
+                prefs.edit()
+                        .putBoolean("ota_pending_boot_verify", false)
+                        .putBoolean("ota_staged_unbooted", false)
+                        .apply();
+            }
+        } catch (Exception ignored) {}
     }
 
     private void deleteRecursive(File f) {
@@ -1191,7 +1294,7 @@ public class MainActivity extends Activity {
                     } catch (Exception ignored) {}
                     return true;
                 }
-                if ("pocketleads.local".equalsIgnoreCase(uri.getHost())) {
+                if ("pocketleads.local".equalsIgnoreCase(uri.getHost()) && "https".equalsIgnoreCase(scheme)) {
                     return false;
                 }
                 try {
@@ -1204,6 +1307,7 @@ public class MainActivity extends Activity {
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 hideNativeSplash();
+                if (url != null && url.contains("views/index.html")) markOtaBootVerified();
                 try {
                     view.setBackgroundColor(Color.parseColor("#090D14"));
                     view.setVisibility(View.VISIBLE);
@@ -1682,6 +1786,39 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public String getOtaChannel() {
+            SharedPreferences prefs = getSharedPreferences("pocketleads_ota", Context.MODE_PRIVATE);
+            return "beta".equalsIgnoreCase(prefs.getString("ota_channel", "live")) ? "beta" : "live";
+        }
+
+        @JavascriptInterface
+        public void setOtaChannel(final String channel) {
+            String clean = "beta".equalsIgnoreCase(String.valueOf(channel)) ? "beta" : "live";
+            SharedPreferences prefs = getSharedPreferences("pocketleads_ota", Context.MODE_PRIVATE);
+            prefs.edit().putString("ota_channel", clean).remove("blocked_build_id").apply();
+            lastOtaCheckAtMs = 0L;
+            checkForOtaExtensionUpdate();
+        }
+
+        @JavascriptInterface
+        public String getOtaHealthStatus() {
+            try {
+                SharedPreferences prefs = getSharedPreferences("pocketleads_ota", Context.MODE_PRIVATE);
+                JSONObject o = new JSONObject();
+                o.put("channel", getOtaChannel());
+                o.put("installedVersion", prefs.getString("installed_version", ""));
+                o.put("installedBuildId", prefs.getString("installed_build_id", ""));
+                o.put("installedSha256", prefs.getString("installed_sha256", ""));
+                o.put("blockedBuildId", prefs.getString("blocked_build_id", ""));
+                o.put("lastRollbackReason", prefs.getString("last_rollback_reason", ""));
+                o.put("lastOtaError", prefs.getString("last_ota_error", ""));
+                return o.toString();
+            } catch (Exception e) {
+                return "{}";
+            }
+        }
+
+        @JavascriptInterface
         public void clearBrowsingCache() {
             mainHandler.post(() -> {
                 try {
@@ -2078,9 +2215,11 @@ public class MainActivity extends Activity {
                             dashboardWebView.resumeTimers();
                         }
                         mainHandler.postDelayed(bgExtractionHeartbeat, 1500L);
-                        showOngoingExtractionNotification(statusText != null && !statusText.isEmpty()
+                        String fgMsg = (statusText != null && !statusText.isEmpty())
                                 ? statusText
-                                : "Extracting leads in background...");
+                                : "Extracting leads in background...";
+                        ExtractionForegroundService.start(MainActivity.this, fgMsg);
+                        showOngoingExtractionNotification(fgMsg);
                     } else {
                         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                         if (extractionWakeLock != null && extractionWakeLock.isHeld()) {
@@ -2089,15 +2228,30 @@ public class MainActivity extends Activity {
                         if (extractionWifiLock != null && extractionWifiLock.isHeld()) {
                             extractionWifiLock.release();
                         }
+                        ExtractionForegroundService.stop(MainActivity.this);
                         cancelOngoingExtractionNotification();
                     }
                 } catch (Exception ignored) {}
             });
         }
 
+        private boolean isTrustedDashboardOrigin() {
+            try {
+                if (dashboardWebView == null) return false;
+                String cur = dashboardWebView.getUrl();
+                return cur != null && cur.toLowerCase().startsWith("https://pocketleads.local/");
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
         @JavascriptInterface
         public void fetchRenderedWebsiteDomAsync(final String urlStr, final int waitMs, final String cbId) {
             mainHandler.post(() -> {
+                if (!isTrustedDashboardOrigin()) {
+                    invokeDashboardCallback(cbId, "{\"ok\":false,\"error\":\"Untrusted origin\"}");
+                    return;
+                }
                 if (!isSafeExternalScrapeUrl(urlStr, false)) {
                     invokeDashboardCallback(cbId, "{\"ok\":false,\"error\":\"Blocked unsafe URL\"}");
                     return;
