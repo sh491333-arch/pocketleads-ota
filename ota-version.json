@@ -1,16 +1,15 @@
 {
   "version": "10.26.03",
-  "versionCode": 206,
-  "channel": "live",
-  "buildId": "10.26.03-20261211-commercial-r8",
+  "versionCode": 159,
+  "buildId": "10.26.03-20261211131039-v49",
   "minApkVersion": "1.0.0",
   "mandatory": true,
-  "zipFile": "PocketLeads-latest.zip?v=10.26.03-20261211-commercial-r8",
-  "zipUrl": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.03-20261211-commercial-r8",
-  "url": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.03-20261211-commercial-r8",
-  "sha256": "d8738e7b651b6e314a15536d9e7053fd49b757c9e3cc25f8f7163301e73e4033",
+  "zipFile": "PocketLeads-latest.zip?v=10.26.03-20261211131039-v49",
+  "zipUrl": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.03-20261211131039-v49",
+  "url": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.03-20261211131039-v49",
+  "sha256": "69846b5431e948fc76b9e1c333f6f3943c62d674f3056a88a25554758fb1835c",
   "sizeBytes": 2275489,
-  "updatedAt": "2026-12-11T06:40:00Z",
-  "releasedAt": "2026-12-11T06:40:00Z",
-  "releaseNotes": "v10.26.03: 1-Click Beta->Live Release Control in Super Admin + Emergency Browser Backup (/health-ui) + Auto-Beta on GitHub Push."
+  "updatedAt": "2026-12-11T13:10:39Z",
+  "releasedAt": "2026-12-11T13:10:39Z",
+  "releaseNotes": "v10.26.03: Cloudflare Edge Proxy + 40-User Concurrency Shield + Zero-Sheet-Read RAM Cache."
 }
