@@ -2,16 +2,16 @@
   "version": "10.26.08",
   "versionCode": 211,
   "channel": "beta",
-  "buildId": "10.26.08-20261211165855-v49",
+  "buildId": "10.26.08-20261211170508-v49",
   "minApkVersion": "1.0.0",
   "mandatory": true,
-  "zipFile": "PocketLeads-beta.zip?v=10.26.08-20261211165855-v49",
-  "zipUrl": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-beta.zip?v=10.26.08-20261211165855-v49",
-  "url": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-beta.zip?v=10.26.08-20261211165855-v49",
-  "sha256": "e73845a2831ffb40c8df5bbb97d03bd737d4b6405d1a568c0f0fc0772b9b24fd",
-  "sizeBytes": 2275526,
-  "updatedAt": "2026-12-11T16:58:55Z",
-  "releasedAt": "2026-12-11T16:58:55Z",
+  "zipFile": "PocketLeads-beta.zip?v=10.26.08-20261211170508-v49",
+  "zipUrl": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-beta.zip?v=10.26.08-20261211170508-v49",
+  "url": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-beta.zip?v=10.26.08-20261211170508-v49",
+  "sha256": "6dc4450c3df20da34d157fc0274feeb71b3fd6b615846d25350d05d76f8fc50b",
+  "sizeBytes": 2275601,
+  "updatedAt": "2026-12-11T17:05:08Z",
+  "releasedAt": "2026-12-11T17:05:08Z",
   "releaseNotes": "v10.26.08 (BETA): SHA-256 Verified OTA + Auto-Rollback + Persistent Edge KV.",
   "qc": {
     "releaseKeystoreSigned": true,
@@ -20,6 +20,6 @@
     "splitPincodes": true,
     "desktopAsarLocked": true,
     "e2eSmokeGate": true,
-    "builtAt": "2026-12-11T16:58:55Z"
+    "builtAt": "2026-12-11T17:05:08Z"
   }
 }
