@@ -1,25 +1,20 @@
 {
-  "version": "10.26.08",
-  "versionCode": 211,
+  "version": "10.26.10",
+  "versionCode": 213,
+  "buildId": "v10.26.10-213-beta-sec",
+  "zipFile": "PocketLeads-beta.zip",
+  "sha256": "42337c3484320405af478fe268d2a4ce4dcac72acbf3e5790e9063f92abe3533",
+  "sizeBytes": 2274545,
+  "notes": "v10.26.02-commercial: Server-Driven Dynamic QC Checklist (auto-extensible without APK updates) inside Super Admin System & OTA Status \u2014 includes Android Permanent Keystore status, CI E2E Smoke, Cloudflare PL_KV, Apps Script live ping, Rate Limiter, and Optional Commercial Modules.",
   "channel": "beta",
-  "buildId": "10.26.08-20261213134113-v49",
-  "minApkVersion": "1.0.0",
-  "mandatory": true,
-  "zipFile": "PocketLeads-beta.zip?v=10.26.08-20261213134113-v49",
-  "zipUrl": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-beta.zip?v=10.26.08-20261213134113-v49",
-  "url": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-beta.zip?v=10.26.08-20261213134113-v49",
-  "sha256": "3867a83d006a5b4e77dc23b873cd46f889b6c8380407357804d526feed0ac3b6",
-  "sizeBytes": 2275601,
-  "updatedAt": "2026-12-13T13:41:13Z",
-  "releasedAt": "2026-12-13T13:41:13Z",
-  "releaseNotes": "v10.26.08 (BETA): SHA-256 Verified OTA + Auto-Rollback + Persistent Edge KV.",
   "qc": {
-    "releaseKeystoreSigned": true,
-    "firebaseGoogleServices": true,
-    "driveSyncConfigured": true,
+    "releaseKeystoreSigned": false,
+    "firebaseGoogleServices": false,
+    "driveSyncConfigured": false,
     "splitPincodes": true,
     "desktopAsarLocked": true,
-    "e2eSmokeGate": true,
-    "builtAt": "2026-12-13T13:41:13Z"
-  }
+    "e2eSmokeGate": true
+  },
+  "updatedAt": "2026-12-12T19:11:09Z",
+  "releaseNotes": "v10.26.10: 2-APK Enterprise Architecture, Option B Strict Device Lock, Co-Admin Checkboxes, Leads Mandatory Filter, Zero-Blank Splash & 1-Click Beta Auto-Test."
 }
