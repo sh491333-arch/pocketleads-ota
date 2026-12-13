@@ -313,13 +313,17 @@ jobs:
               data = json.loads(gs.read_text(encoding="utf-8"))
               clients = data.get("client", [])
               pkgs = [c.get("client_info", {}).get("android_client_info", {}).get("package_name") for c in clients]
-              if "com.pocketleads.pro" in pkgs and "com.pocketleads.admin" not in pkgs:
-                  base_c = copy.deepcopy(clients[pkgs.index("com.pocketleads.pro")])
-                  base_c["client_info"]["android_client_info"]["package_name"] = "com.pocketleads.admin"
-                  clients.append(base_c)
+              if clients:
+                  for needed_pkg in ("com.pocketleads.pro", "com.pocketleads.admin"):
+                      if needed_pkg not in pkgs:
+                          base_c = copy.deepcopy(clients[0])
+                          base_c.setdefault("client_info", {}).setdefault("android_client_info", {})["package_name"] = needed_pkg
+                          clients.append(base_c)
+                          pkgs.append(needed_pkg)
+                          print(f"Added {needed_pkg} client entry to google-services.json for dual-APK build.")
                   data["client"] = clients
                   gs.write_text(json.dumps(data, indent=2), encoding="utf-8")
-                  print("Added com.pocketleads.admin client entry to google-services.json for dual-APK build.")
+                  print("google-services.json packages ready:", pkgs)
           PYEOF
 
       - name: Build Signed Dual APKs (PocketLeads Admin + Clean Customer PocketLeads PRO)
@@ -330,11 +334,11 @@ jobs:
           REQUIRE_RELEASE_KEYSTORE: ${{ github.event.inputs.strict_signing || 'false' }}
         run: |
           # 1. Build PocketLeads Admin APK (includes Super Admin Control Panel & Beta Channel)
-          gradle assembleAdminRelease --no-daemon
+          gradle assembleAdminRelease --no-daemon --stacktrace
           cp app/build/outputs/apk/admin/release/app-admin-release.apk PocketLeads-Admin-Beta.apk
           # 2. Strip Super Admin JS completely from APK assets before building Customer PocketLeads PRO APK!
-          rm -f app/src/main/assets/extension/modules/super-admin.js
-          gradle assembleCustomerRelease --no-daemon
+          rm -f app/src/main/assets/pocketleads/modules/super-admin.js app/src/main/assets/pocketleads/libs/super-admin.js
+          gradle assembleCustomerRelease --no-daemon --stacktrace
           cp app/build/outputs/apk/customer/release/app-customer-release.apk PocketLeads-PRO.apk
 
       - name: Upload Ready-to-Install Dual APKs (Customer + Admin)
