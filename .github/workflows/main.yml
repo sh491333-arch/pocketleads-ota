@@ -303,22 +303,55 @@ jobs:
             echo "- ℹ️ **Google Drive Auto-Replace:** Optional (GitHub Release direct download is active)" >> $GITHUB_STEP_SUMMARY
           fi
 
-      - name: Build Signed Release & Debug APK
+      - name: Ensure google-services.json Supports Both Customer & Admin Package IDs
+        run: |
+          python3 - << 'PYEOF'
+          import json, copy
+          from pathlib import Path
+          gs = Path("app/google-services.json")
+          if gs.exists():
+              data = json.loads(gs.read_text(encoding="utf-8"))
+              clients = data.get("client", [])
+              pkgs = [c.get("client_info", {}).get("android_client_info", {}).get("package_name") for c in clients]
+              if "com.pocketleads.pro" in pkgs and "com.pocketleads.admin" not in pkgs:
+                  base_c = copy.deepcopy(clients[pkgs.index("com.pocketleads.pro")])
+                  base_c["client_info"]["android_client_info"]["package_name"] = "com.pocketleads.admin"
+                  clients.append(base_c)
+                  data["client"] = clients
+                  gs.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                  print("Added com.pocketleads.admin client entry to google-services.json for dual-APK build.")
+          PYEOF
+
+      - name: Build Signed Dual APKs (PocketLeads Admin + Clean Customer PocketLeads PRO)
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           REQUIRE_RELEASE_KEYSTORE: ${{ github.event.inputs.strict_signing || 'false' }}
         run: |
-          gradle assembleDebug assembleRelease --no-daemon
-          cp app/build/outputs/apk/release/app-release.apk PocketLeads-PRO.apk
+          # 1. Build PocketLeads Admin APK (includes Super Admin Control Panel & Beta Channel)
+          gradle assembleAdminRelease --no-daemon
+          cp app/build/outputs/apk/admin/release/app-admin-release.apk PocketLeads-Admin-Beta.apk
+          # 2. Strip Super Admin JS completely from APK assets before building Customer PocketLeads PRO APK!
+          rm -f app/src/main/assets/extension/modules/super-admin.js
+          gradle assembleCustomerRelease --no-daemon
+          cp app/build/outputs/apk/customer/release/app-customer-release.apk PocketLeads-PRO.apk
 
-      - name: Upload Ready-to-Install PocketLeads-PRO.apk
+      - name: Upload Ready-to-Install Dual APKs (Customer + Admin)
         uses: actions/upload-artifact@v4
         with:
           name: PocketLeads-PRO-APK-Download
           path: |
             PocketLeads-PRO.apk
+            PocketLeads-Admin-Beta.apk
+
+      - name: Publish 1-Tap Direct Download BETA Admin APK to GitHub Release (beta-latest)
+        if: ${{ (github.event.inputs.ota_channel || 'beta') == 'beta' && github.event.inputs.promote_beta_to_live != true && github.event.inputs.promote_beta_to_live != 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view beta-latest >/dev/null 2>&1 || gh release create beta-latest --prerelease --title "PocketLeads Admin Beta Testing" --notes "Internal Beta APK for PocketLeads Admin 1-tap testing before Live promotion."
+          gh release upload beta-latest PocketLeads-Admin-Beta.apk --clobber
 
       - name: Publish 1-Tap Direct Download APK to GitHub Release (latest)
         if: ${{ (github.event.inputs.ota_channel || 'beta') != 'beta' || github.event.inputs.promote_beta_to_live == true || github.event.inputs.promote_beta_to_live == 'true' }}
