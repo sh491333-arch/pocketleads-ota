@@ -2,15 +2,24 @@
   "version": "10.26.10",
   "versionCode": 213,
   "channel": "live",
-  "buildId": "v10.26.10-213-live",
+  "buildId": "10.26.10-20261213152550-v49",
   "minApkVersion": "1.0.0",
   "mandatory": true,
-  "zipFile": "PocketLeads-latest.zip?v=10.26.10-213",
-  "zipUrl": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.10-213",
-  "url": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.10-213",
-  "sha256": "ca19b22f41127a6b6e0d09c04dfeb540611fa6dfe9136d220f027140d0a8d4b8",
+  "zipFile": "PocketLeads-latest.zip?v=10.26.10-20261213152550-v49",
+  "zipUrl": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.10-20261213152550-v49",
+  "url": "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/PocketLeads-latest.zip?v=10.26.10-20261213152550-v49",
+  "sha256": "e9455fba03d1927cc80c5cee09c27c9e791cb1dc165a5ef4d166ccbc33153f2c",
   "sizeBytes": 2073529,
-  "updatedAt": "2026-12-12T19:11:09Z",
-  "releasedAt": "2026-12-11T17:00:00Z",
-  "releaseNotes": "v10.26.10: 2-APK Enterprise Architecture, Option B Strict Device Lock, Co-Admin Checkboxes, Leads Mandatory Filter, Zero-Blank Splash & 1-Click Beta Auto-Test."
+  "updatedAt": "2026-12-13T15:25:50Z",
+  "releasedAt": "2026-12-13T15:25:50Z",
+  "releaseNotes": "v10.26.10 (LIVE): SHA-256 Verified OTA + Auto-Rollback + Persistent Edge KV.",
+  "qc": {
+    "releaseKeystoreSigned": true,
+    "firebaseGoogleServices": true,
+    "driveSyncConfigured": true,
+    "splitPincodes": true,
+    "desktopAsarLocked": true,
+    "e2eSmokeGate": true,
+    "builtAt": "2026-12-13T15:25:50Z"
+  }
 }
