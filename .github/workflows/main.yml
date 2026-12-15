@@ -1,6 +1,7 @@
 name: Build PocketLeads APK & Publish OTA Update
 
 on:
+  workflow_call:
   push:
     branches: [ "main", "master" ]
   workflow_dispatch:
@@ -34,7 +35,7 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Unpack Android Engine & Sync PocketLeads-latest.zip for OTA Live Update
+      - name: Unpack Android Engine & Prepare isolated OTA assets
         env:
           OTA_CHANNEL: ${{ github.event.inputs.ota_channel || 'beta' }}
           PROMOTE_BETA_TO_LIVE: ${{ github.event.inputs.promote_beta_to_live || 'false' }}
@@ -75,8 +76,11 @@ jobs:
           import hashlib
           ota_channel = os.environ.get("OTA_CHANNEL", "live").strip().lower()
           promote_beta = os.environ.get("PROMOTE_BETA_TO_LIVE", "false").strip().lower() == "true"
-          zip_path = Path("PocketLeads-beta.zip") if promote_beta else Path("PocketLeads-latest.zip")
-          assets_ext = Path("app/src/main/assets/pocketleads")
+          from customer_assets import clean, package
+          if ota_channel!='beta' and not promote_beta: raise RuntimeError("Live requires explicit beta approval")
+          zip_path=Path("PocketLeads-beta.zip" if promote_beta else "PocketLeads-source.zip")
+          if promote_beta and not Path("ota-version-beta.json").is_file(): raise RuntimeError("Missing Beta manifest")
+          assets_ext = Path("app/src/admin/assets/pocketleads")
           assets_core = Path("app/src/main/assets/android_core")
 
           if not zip_path.exists():
@@ -85,7 +89,7 @@ jobs:
               beta_meta = json.loads(Path("ota-version-beta.json").read_text(encoding="utf-8"))
               expected_beta_sha = str(beta_meta.get("sha256") or "").strip().lower()
               actual_beta_sha = hashlib.sha256(zip_path.read_bytes()).hexdigest().lower()
-              if expected_beta_sha and expected_beta_sha != actual_beta_sha:
+              if beta_meta.get("channel")!="beta" or not expected_beta_sha or expected_beta_sha != actual_beta_sha or beta_meta.get('engineSha256')!=hashlib.sha256(engine_zip.read_bytes()).hexdigest() or beta_meta.get('stripSha256')!=hashlib.sha256(Path('customer_assets.py').read_bytes()).hexdigest():
                   raise RuntimeError(f"Beta promotion aborted: SHA-256 mismatch (expected {expected_beta_sha}, got {actual_beta_sha})")
               print(f"Verified PocketLeads-beta.zip SHA-256 ({actual_beta_sha[:12]}...) before promotion!")
 
@@ -167,23 +171,20 @@ jobs:
               if "chrome-android-polyfill.js" not in ntxt:
                   navbar_p.write_text("<!-- chrome-android-polyfill.js -->\n" + ntxt, encoding="utf-8")
 
+          customer=Path('app/src/customer/assets/pocketleads')
+          if customer.exists(): shutil.rmtree(customer)
+          shutil.copytree(assets_ext,customer)
+          clean(customer)
+          package(customer,'customer-candidate.zip')
+          candidate_sha=hashlib.sha256(Path('customer-candidate.zip').read_bytes()).hexdigest()
           if promote_beta:
-              ota_channel = "live"
-              target_zip = "PocketLeads-latest.zip"
-              target_meta = "ota-version.json"
-              shutil.copy2("PocketLeads-beta.zip", Path(target_zip))
-              print("Promoted verified PocketLeads-beta.zip -> PocketLeads-latest.zip!")
+              if candidate_sha!=beta_meta.get('customerSha256'): raise ValueError('Customer assets changed after beta')
+              ota_channel='live'
+              target_zip,target_meta="PocketLeads-latest.zip","ota-version.json"
+              shutil.copyfile("customer-candidate.zip",target_zip)
           else:
-              target_zip = "PocketLeads-beta.zip" if ota_channel == "beta" else "PocketLeads-latest.zip"
-              target_meta = "ota-version-beta.json" if ota_channel == "beta" else "ota-version.json"
-              # Write ONLY to target_zip so beta builds NEVER modify PocketLeads-latest.zip or corrupt live SHA-256!
-              with zipfile.ZipFile(Path(target_zip), "w", zipfile.ZIP_DEFLATED) as zf:
-                  for root, dirs, files in os.walk(assets_ext):
-                      for f in files:
-                          full_p = Path(root) / f
-                          rel_p = full_p.relative_to(assets_ext)
-                          zf.write(full_p, arcname=str(rel_p))
-
+              target_zip,target_meta="PocketLeads-beta.zip","ota-version-beta.json"
+              package(assets_ext,target_zip)
           manifest_data = json.loads((assets_ext / "manifest.json").read_text(encoding="utf-8"))
           ver = manifest_data.get("version", "10.19.49")
           ts = datetime.datetime.utcnow().strftime("%Y%m%d%H%M%S")
@@ -207,13 +208,13 @@ jobs:
               "updatedAt": now_iso,
               "releasedAt": now_iso,
               "releaseNotes": f"v{ver} ({ota_channel.upper()}): SHA-256 Verified OTA + Auto-Rollback + Persistent Edge KV.",
+              "engineSha256":hashlib.sha256(engine_zip.read_bytes()).hexdigest(),
+              "stripSha256":hashlib.sha256(Path('customer_assets.py').read_bytes()).hexdigest(),
+              "customerSha256":candidate_sha,
               "qc": {
-                  "releaseKeystoreSigned": os.environ.get("QC_HAS_KEYSTORE", "").strip().lower() == "true",
-                  "firebaseGoogleServices": Path("app/google-services.json").exists() or Path("google-services.json").exists(),
-                  "driveSyncConfigured": os.environ.get("QC_HAS_GDRIVE", "").strip().lower() == "true",
-                  "splitPincodes": True,
-                  "desktopAsarLocked": True,
-                  "e2eSmokeGate": True,
+                  "splitPincodes":not (assets_ext/"india-pincodes.json").exists() and Path("app/src/main/assets/india-pincodes.json").is_file(),
+                  "desktopAsarLocked":None,
+                  "e2eSmokeGate":None,
                   "builtAt": now_iso
               }
           }
@@ -221,12 +222,12 @@ jobs:
           print(f"Prepared OTA channel={ota_channel}, file={target_zip}, sha256={zsha}")
           EOF
 
-      - name: Run Automated E2E Smoke Tests (Pre-OTA Gate)
+      - name: Run JS syntax checks (Pre-OTA Gate)
         run: |
           node -e "
             const fs = require('fs'), path = require('path'), cp = require('child_process');
-            const extRoot = 'app/src/main/assets/pocketleads';
-            const checkFiles = ['libs/account.js', 'libs/partner-hub.js', 'modules/shared-api.js', 'modules/user-dashboard.js', 'modules/partner-dashboard.js', 'modules/super-admin.js'];
+            const extRoot = 'app/src/admin/assets/pocketleads';
+            const checkFiles = ['libs/account.js','libs/partner-hub.js','modules/shared-api.js','modules/user-dashboard.js','modules/partner-dashboard.js',...fs.readdirSync(extRoot+'/modules/super-admin').filter(f=>f.endsWith('.js')).map(f=>'modules/super-admin/'+f)];
             let checked = 0;
             for (const f of checkFiles) {
               const fp = path.join(extRoot, f);
@@ -235,29 +236,9 @@ jobs:
               if (fs.readFileSync(fp, 'utf8').includes('9330165250')) throw new Error('Security Fail: hardcoded admin phone in ' + f);
               checked++;
             }
-            console.log('E2E CI SMOKE TESTS PASSED (' + checked + ' files): JS bundle syntax + Zero-Trust security verified!');
+            console.log('JS SYNTAX CHECKS PASSED (' + checked + ' files): JS bundle syntax + Zero-Trust security verified!');
           "
 
-      - name: Publish OTA Update (Channel-Isolated + Strict Push Verification)
-        env:
-          OTA_CHANNEL: ${{ github.event.inputs.ota_channel || 'beta' }}
-          PROMOTE_BETA_TO_LIVE: ${{ github.event.inputs.promote_beta_to_live || 'false' }}
-        run: |
-          git config user.name "PocketLeads Auto-Updater"
-          git config user.email "actions@github.com"
-          if [ "$OTA_CHANNEL" = "beta" ] && [ "$PROMOTE_BETA_TO_LIVE" != "true" ]; then
-            git add ota-version-beta.json PocketLeads-beta.zip
-            MSG="chore(ota): publish BETA OTA update [skip ci]"
-          else
-            git add ota-version.json PocketLeads-latest.zip
-            MSG="chore(ota): publish LIVE OTA update [skip ci]"
-          fi
-          if ! git diff --cached --quiet; then
-            git commit -m "$MSG"
-            # Autostash any unpacked build artifacts so git pull --rebase never fails on Beta or Live publish
-            git pull --rebase --autostash origin "${GITHUB_REF_NAME:-main}"
-            git push origin "HEAD:${GITHUB_REF_NAME:-main}"
-          fi
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -278,7 +259,7 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           GDRIVE_SA: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
-          STRICT_SIGNING: ${{ github.event.inputs.strict_signing || 'false' }}
+          STRICT_SIGNING: ${{ github.event.inputs.strict_signing || (github.event.inputs.build_beta == 'true' && 'true') || 'false' }}
         run: |
           echo "### PocketLeads PRO Commercial Build Readiness" >> $GITHUB_STEP_SUMMARY
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
@@ -313,17 +294,10 @@ jobs:
               data = json.loads(gs.read_text(encoding="utf-8"))
               clients = data.get("client", [])
               pkgs = [c.get("client_info", {}).get("android_client_info", {}).get("package_name") for c in clients]
-              if clients:
-                  for needed_pkg in ("com.pocketleads.pro", "com.pocketleads.admin"):
-                      if needed_pkg not in pkgs:
-                          base_c = copy.deepcopy(clients[0])
-                          base_c.setdefault("client_info", {}).setdefault("android_client_info", {})["package_name"] = needed_pkg
-                          clients.append(base_c)
-                          pkgs.append(needed_pkg)
-                          print(f"Added {needed_pkg} client entry to google-services.json for dual-APK build.")
-                  data["client"] = clients
-                  gs.write_text(json.dumps(data, indent=2), encoding="utf-8")
-                  print("google-services.json packages ready:", pkgs)
+              if not all(p in pkgs for p in ('com.pocketleads.admin','com.pocketleads.pro')):
+                  raise SystemExit('Use genuine Firebase clients for both Android packages')
+          else:
+              raise SystemExit('Supply Firebase google-services.json for both Android clients')
           PYEOF
 
       - name: Build Signed Dual APKs (PocketLeads Admin + Clean Customer PocketLeads PRO)
@@ -331,15 +305,35 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-          REQUIRE_RELEASE_KEYSTORE: ${{ github.event.inputs.strict_signing || 'false' }}
+          PROMOTING: ${{ github.event.inputs.promote_beta_to_live || 'false' }}
+          REQUIRE_RELEASE_KEYSTORE: ${{ github.event.inputs.strict_signing || (github.event.inputs.build_beta == 'true' && 'true') || 'false' }}
         run: |
           # 1. Build PocketLeads Admin APK (includes Super Admin Control Panel & Beta Channel)
           gradle assembleAdminRelease --no-daemon --stacktrace
           cp app/build/outputs/apk/admin/release/app-admin-release.apk PocketLeads-Admin-Beta.apk
-          # 2. Strip Super Admin JS completely from APK assets before building Customer PocketLeads PRO APK!
-          rm -f app/src/main/assets/pocketleads/modules/super-admin.js app/src/main/assets/pocketleads/libs/super-admin.js
+
           gradle assembleCustomerRelease --no-daemon --stacktrace
           cp app/build/outputs/apk/customer/release/app-customer-release.apk PocketLeads-PRO.apk
+
+          sdk=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$sdk" verify PocketLeads-PRO.apk
+          "$sdk" verify PocketLeads-Admin-Beta.apk
+          python3 - <<'PYCODE'
+          import json,zipfile,os
+          from pathlib import Path
+          with zipfile.ZipFile("PocketLeads-PRO.apk") as apk:
+              names=[p for p in apk.namelist() if p.startswith("assets/pocketleads/")]
+              assert "assets/pocketleads/manifest.json" in names and not any('super-admin' in p for p in names)
+              for p in names:
+                  if p.endswith(('.html','.js','.css')):
+                      assert b'plsuperadmin' not in apk.read(p).lower(),p
+          with zipfile.ZipFile("PocketLeads-Admin-Beta.apk") as apk:
+              assert "assets/pocketleads/modules/super-admin/controller.js" in apk.namelist()
+          m=Path("ota-version.json" if os.getenv('PROMOTING')=='true' else 'ota-version-beta.json')
+          data=json.loads(m.read_text())
+          data['qc'].update(releaseKeystoreSigned=True,firebaseGoogleServices=True,customerAssetsChecked=True)
+          m.write_text(json.dumps(data,indent=2))
+          PYCODE
 
       - name: Upload Ready-to-Install Dual APKs (Customer + Admin)
         uses: actions/upload-artifact@v4
@@ -364,6 +358,27 @@ jobs:
         run: |
           gh release view latest >/dev/null 2>&1 || gh release create latest --title "PocketLeads PRO Latest Release" --notes "Direct 1-tap APK & Windows EXE downloads for PocketLeads PRO."
           gh release upload latest PocketLeads-PRO.apk --clobber
+      - name: Publish OTA Update (Channel-Isolated + Strict Push Verification)
+        env:
+          OTA_CHANNEL: ${{ github.event.inputs.ota_channel || 'beta' }}
+          PROMOTE_BETA_TO_LIVE: ${{ github.event.inputs.promote_beta_to_live || 'false' }}
+        run: |
+          git config user.name "PocketLeads Auto-Updater"
+          git config user.email "actions@github.com"
+          if [ "$OTA_CHANNEL" = "beta" ] && [ "$PROMOTE_BETA_TO_LIVE" != "true" ]; then
+            git add ota-version-beta.json PocketLeads-beta.zip
+            MSG="chore(ota): publish BETA OTA update [skip ci]"
+          else
+            git add ota-version.json PocketLeads-latest.zip
+            MSG="chore(ota): publish LIVE OTA update [skip ci]"
+          fi
+          if ! git diff --cached --quiet; then
+            git commit -m "$MSG"
+
+
+            git push origin "HEAD:${GITHUB_REF_NAME:-main}"
+          fi
+
 
       - name: Auto-Replace Latest APK in Google Drive (Same Permanent File ID)
         if: ${{ (github.event.inputs.ota_channel || 'beta') != 'beta' || github.event.inputs.promote_beta_to_live == true || github.event.inputs.promote_beta_to_live == 'true' }}
@@ -402,10 +417,13 @@ jobs:
   build-windows-exe:
     needs: build-apk
     runs-on: windows-latest
+    if: ${{ github.event.inputs.promote_beta_to_live == 'true' }}
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+        with:
+          ref: main
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
         with:
