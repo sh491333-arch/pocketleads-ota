@@ -7,6 +7,25 @@
   "client": [
     {
       "client_info": {
+        "mobilesdk_app_id": "1:493321743995:android:0a6d46756f6026f7213cde",
+        "android_client_info": {
+          "package_name": "com.pocketleads.admin"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCljau6UEh4871edklpXG_BxA50hBlSDSg"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
         "mobilesdk_app_id": "1:493321743995:android:6129644348bd24f0213cde",
         "android_client_info": {
           "package_name": "com.pocketleads.pro"
