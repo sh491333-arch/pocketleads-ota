@@ -1,0 +1,28 @@
+name = "pocketleads-edge"
+main = "cloudflare_worker.js"
+compatibility_date = "2024-12-01"
+
+# 1. Create KV namespace once: npx wrangler kv namespace create PL_KV
+#    Then paste the returned ID below:
+[[kv_namespaces]]
+binding = "PL_KV"
+id = "REPLACE_WITH_YOUR_PL_KV_NAMESPACE_ID"
+
+# 2. For the manual dashboard route use DB binding and Admin setup. No SQL or scale secret needed.
+#    npx wrangler d1 create pocketleads-db
+#    For CLI only, configure IDs before deploying. Keep existing bindings and secrets.
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "pocketleads-db"
+# database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# 3. 1-minute Cron Trigger (auto-drains KV credit queue/DLQ + dispatches scheduled FCM pushes)
+[triggers]
+crons = ["* * * * *"]
+
+# 4. Set these encrypted Secrets in Cloudflare Dashboard -> Worker -> Settings -> Variables & Secrets:
+#    npx wrangler secret put CF_EDGE_SECRET
+#    npx wrangler secret put RAZORPAY_WEBHOOK_SECRET
+#    npx wrangler secret put FCM_SERVICE_ACCOUNT_JSON
+#    npx wrangler secret put SUPER_ADMIN_PHONE        # e.g. 9330165250
+#    npx wrangler secret put SUPER_ADMIN_PIN          # optional 6-digit PIN for high-risk Admin actions
