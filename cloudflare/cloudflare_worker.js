@@ -932,7 +932,7 @@ function buildEdgeHealthStatus(env) {
   if (!bindings.SUPER_ADMIN_PHONE_ENV) warnings.push("SUPER_ADMIN_PHONE secret not set (owner login disabled).");
   return {
     status: warnings.length === 0 ? "healthy" : "degraded",
-    version: "10.28.6",
+    version: "10.28.7",
     bindings,
     warnings,
     timestamp: new Date().toISOString()
@@ -2764,8 +2764,8 @@ const CORS_HEADERS = {
 function jsonResponse(obj, status = 200) {
   const payload = Object.assign({}, obj || {}, {
     backend: "PocketLeadsBackend",
-    version: obj?.version || "10.28.6",
-    workerVersion:"10.28.6",
+    version: obj?.version || "10.28.7",
+    workerVersion:"10.28.7",
     edgeAccelerated: true
   });
   return new Response(JSON.stringify(payload), {
@@ -4511,6 +4511,7 @@ async function asset283(env,path,seconds){
  const r=await fetch(url,opts);return r.status>=300&&r.status<400?new Response(null,{status:502}):r;
 }
 function liveMeta283(meta){
+ if(meta?.channel==='beta')delete meta.apkDownloadUrl;
  if(meta?.channel==='live'){meta.url=meta.zipUrl=meta.proxyZipUrl;delete meta.zipFile;}
  return meta;
 }
@@ -4642,6 +4643,11 @@ const main281={
           const acct=await wallet(env,normKey);
           if(!acct)return jsonResponse({status:'unavailable'},503);
           if(!acct.enabled)return jsonResponse({status:'denied',reason:'account_restricted'},403);
+        }
+        if(params.checkAccess===true){
+          const owner=getSuperAdminPhoneEdge(env);
+          const access287=!owner?'setup':(owner===phone||await getCoAdminRecordEdge(env,phone))?'eligible':'unassigned';
+          return jsonResponse({status:'ok',verified286:true,access287});
         }
         return jsonResponse({status:'ok',verified286:true});
       }
@@ -6273,9 +6279,8 @@ const main281={
               meta.updateMode = (savedMode === "silent") ? "silent" : "popup";
               meta.channel = channel;
               meta.proxyZipUrl = reqUrl.origin + "/exec?action=otazip&channel=" + channel + "&v=" + encodeURIComponent(String(meta.buildId || meta.version || nowMs));
-              meta.apkDownloadUrl = (channel === "beta")
-                ? ("https://github.com/" + ghRepo + "/releases/download/beta-latest/PocketLeads-Admin-Beta.apk?v=" + encodeURIComponent(String(meta.versionCode || meta.version || nowMs)))
-                : (reqUrl.origin + "/download/apk?fresh=1&v=" + encodeURIComponent(String(meta.versionCode || meta.version || nowMs)));
+              if(channel==='beta') delete meta.apkDownloadUrl;
+              else meta.apkDownloadUrl=reqUrl.origin+"/download/apk?fresh=1&v="+encodeURIComponent(String(meta.versionCode||meta.version||nowMs));
               liveMeta283(meta);
               edgeOtaMetaCacheByChannel[channel] = { data: meta, expiresAt: nowMs + 60000 };
               if (env && env.PL_KV && ctx && typeof ctx.waitUntil === "function") {
