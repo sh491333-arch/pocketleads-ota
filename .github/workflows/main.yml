@@ -329,9 +329,30 @@ jobs:
           set -euo pipefail
           : "${PL_SIGNER_SHA256:?Missing expected signer}"
           for package in PocketLeads-PRO.apk PocketLeads-Admin-Beta.apk; do
-            "$sdk" verify --print-certs "$package" > "$RUNNER_TEMP/cert-info"
-            signer=$(awk -F': ' '/^Signer #1 certificate SHA-256 digest:/ {print $2}' "$RUNNER_TEMP/cert-info")
-            test "${signer,,}" = "${PL_SIGNER_SHA256,,}" || { echo "Signing certificate mismatch"; exit 1; }
+            echo "Verifying release certificate for $package"
+            "$sdk" verify --print-certs --print-certs-pem "$package" > "$RUNNER_TEMP/cert-info"
+            python3 - "$package" "$RUNNER_TEMP/cert-info" "$RUNNER_TEMP/release.der" <<'CERTCHECK'
+          import base64, hashlib, os, pathlib, re, sys
+          package, report, reference = sys.argv[1:]
+          def fail(reason):
+              sys.exit(f"::error::{package} - {reason}")
+          expected = pathlib.Path(reference).read_bytes()
+          if not expected or hashlib.sha256(expected).hexdigest() != os.environ['PL_SIGNER_SHA256'].lower():
+              fail("Keystore certificate and build fingerprint differ")
+          data = pathlib.Path(report).read_bytes().replace(b'\r\n',b'\n')
+          start, end = b'-----BEGIN CERTIFICATE-----', b'-----END CERTIFICATE-----'
+          blocks = re.findall(rb'^-----BEGIN CERTIFICATE-----\n(.*?)^-----END CERTIFICATE-----$', data, re.M | re.S)
+          if not blocks or len(blocks) != data.count(start) or len(blocks) != data.count(end):
+              fail("Certificate output missing or incomplete. Check Android Build Tools.")
+          for block in blocks:
+              try:
+                  cert = base64.b64decode(b''.join(block.split()),validate=True)
+              except ValueError:
+                  fail("Invalid certificate output")
+              if cert != expected:
+                  fail("APK certificate differs from configured release keystore. Do not replace the key.")
+          print(package, "release certificate verified")
+          CERTCHECK
             manifest=$("$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$package")
             if grep -Eq 'REQUEST_INSTALL_PACKAGES|INSTALL_PACKAGES|REQUEST_DELETE_PACKAGES' <<< "$manifest"; then echo "Unexpected installer permission"; exit 1; fi
           done
