@@ -326,8 +326,18 @@ jobs:
           cp app/build/outputs/apk/customer/release/app-customer-release.apk PocketLeads-PRO.apk
 
           sdk=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
-          "$sdk" verify PocketLeads-PRO.apk
-          "$sdk" verify PocketLeads-Admin-Beta.apk
+          set -euo pipefail
+          : "${PL_SIGNER_SHA256:?Missing expected signer}"
+          for package in PocketLeads-PRO.apk PocketLeads-Admin-Beta.apk; do
+            "$sdk" verify --print-certs "$package" > "$RUNNER_TEMP/cert-info"
+            signer=$(awk -F': ' '/^Signer #1 certificate SHA-256 digest:/ {print $2}' "$RUNNER_TEMP/cert-info")
+            test "${signer,,}" = "${PL_SIGNER_SHA256,,}" || { echo "Signing certificate mismatch"; exit 1; }
+            manifest=$("$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$package")
+            if grep -Eq 'REQUEST_INSTALL_PACKAGES|INSTALL_PACKAGES|REQUEST_DELETE_PACKAGES' <<< "$manifest"; then echo "Unexpected installer permission"; exit 1; fi
+          done
+          sha256sum PocketLeads-PRO.apk PocketLeads-Admin-Beta.apk > SHA256SUMS.txt
+          echo "Signing certificate SHA-256 $PL_SIGNER_SHA256" >> "$GITHUB_STEP_SUMMARY"
+          cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
           python3 - <<'PYCODE'
           import json,zipfile,os
           from pathlib import Path
@@ -354,7 +364,21 @@ jobs:
           m.write_text(json.dumps(data,indent=2))
           PYCODE
 
-      - name: Upload Ready-to-Install Dual APKs (Customer + Admin)
+      - name: Scan both release APKs before upload
+        shell: bash
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clamav clamav-freshclam
+          sudo systemctl stop clamav-freshclam || true
+          sudo freshclam
+          clamscan --version
+          clamscan --scan-archive=yes --alert-exceeds-max=yes --max-filesize=100M --max-scansize=400M PocketLeads-PRO.apk PocketLeads-Admin-Beta.apk
+          sha256sum -c SHA256SUMS.txt
+          echo "Both APKs passed ClamAV. Play Protect and Defender review are separate." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload checked dual APKs and hashes
         uses: actions/upload-artifact@v4
         with:
           name: PocketLeads-PRO-APK-Download
@@ -362,13 +386,7 @@ jobs:
             PocketLeads-PRO.apk
             PocketLeads-Admin-Beta.apk
 
-      - name: Publish 1-Tap Direct Download BETA Admin APK to GitHub Release (beta-latest)
-        if: ${{ (github.event.inputs.ota_channel || 'beta') == 'beta' && github.event.inputs.promote_beta_to_live != true && github.event.inputs.promote_beta_to_live != 'true' }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release view beta-latest >/dev/null 2>&1 || gh release create beta-latest --prerelease --title "PocketLeads Admin Beta Testing" --notes "Internal Beta APK for PocketLeads Admin 1-tap testing before Live promotion."
-          gh release upload beta-latest PocketLeads-Admin-Beta.apk --clobber
+            SHA256SUMS.txt
 
       - name: Publish 1-Tap Direct Download APK to GitHub Release (latest)
         if: ${{ (github.event.inputs.ota_channel || 'beta') != 'beta' || github.event.inputs.promote_beta_to_live == true || github.event.inputs.promote_beta_to_live == 'true' }}
