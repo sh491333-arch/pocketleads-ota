@@ -1,4 +1,4 @@
-/** PocketLeads PRO v10.28.0 beta. Setup, migration and test scope are in START-HERE.md.
+/** PocketLeads PRO v10.28.3 beta. Setup, migration and test scope are in START-HERE.md.
  * Capacity is a target. Measured live concurrency depends on upstream providers and quotas.
  */
 
@@ -18,7 +18,7 @@ const UNLIMITED_USAGE_LIMIT = 999999999;
 // - Optional override: env.TEXTPLATE_API_KEY & env.TEXTPLATE_TEMPLATE_ID in Cloudflare Secrets.
 // ============================================================================
 const TEXTPLATE_SEND_SMS_URL = "https://api.textplate.in/v1/send-sms";
-const SUPER_ADMIN_PHONE = "9330165250"; // HARD-CODED Super Admin Guard
+const SUPER_ADMIN_PHONE = ''; // Owner configured with a Worker secret.
 const OTP_TTL_MS = 5 * 60 * 1000;      // 5-minute OTP validity
 const OTP_RESEND_COOLDOWN_MS = 30000;  // 30-second resend cooldown
 const OTP_MAX_ATTEMPTS = 5;
@@ -929,10 +929,10 @@ function buildEdgeHealthStatus(env) {
   if (!bindings.PL_KV) warnings.push("PL_KV namespace not bound: edge state falling back to volatile RAM.");
   if (!bindings.CF_EDGE_SECRET) warnings.push("CF_EDGE_SECRET missing or < 8 chars.");
   if (!bindings.RAZORPAY_WEBHOOK_SECRET) warnings.push("RAZORPAY_WEBHOOK_SECRET not configured.");
-  if (!bindings.SUPER_ADMIN_PHONE_ENV) warnings.push("SUPER_ADMIN_PHONE secret not set (using built-in fallback).");
+  if (!bindings.SUPER_ADMIN_PHONE_ENV) warnings.push("SUPER_ADMIN_PHONE secret not set (owner login disabled).");
   return {
     status: warnings.length === 0 ? "healthy" : "degraded",
-    version: "10.26.08",
+    version: "10.28.6",
     bindings,
     warnings,
     timestamp: new Date().toISOString()
@@ -940,22 +940,42 @@ function buildEdgeHealthStatus(env) {
 }
 
 // v10.26.01: All-in-One Live Health Check (Cloudflare + Apps Script Ping + GitHub Live/Beta OTA)
-async function buildFullSystemHealthReport(env, gasUrl, edgeSecret) {
+const localOps285={since:Date.now(),denied:0,limited:0,tries:0,ok:0,ms:0};
+async function health285(env){
+  const out={edge:{...localOps285}};
+  if(!env.DB||!scaleOn(env))return out;
+  try{
+    const p=await scalePolicy(env);
+    const [accounts,events,sync]=await env.DB.batch([
+      env.DB.prepare('SELECT COUNT(*) wallets,SUM(dirty) pending FROM pl_accounts'),
+      stmt(env.DB,'SELECT COUNT(DISTINCT CASE WHEN created>? THEN k END) active, COALESCE(SUM(saved),0) saved, COUNT(settled) completed, SUM(CASE WHEN settled IS NULL AND until_ms<=? THEN 1 ELSE 0 END) expired FROM pl_events WHERE created>=?',Date.now()-120000,Date.now(),Date.parse(nightly())),
+      env.DB.prepare("SELECT v FROM pl_config WHERE k='health_sync'")
+    ]);
+    out.db={...accounts.results[0],...events.results[0],lastSync:Number(sync.results[0]?.v)||null,bytes:accounts.meta?.size_after||null,
+      reads:p.totals.observed_reads??null,writes:p.totals.observed_writes??null,calls:p.totals.observed_calls??null,
+      plan:p.plan,budget:p.budget,estimate:p.estimated,native:p.nativeOnly};
+  }catch{out.dbError=true}
+  return out;
+}
+async function buildFullSystemHealthReport(env, gasUrl, edgeSecret, ownerOps=false) {
   const base = buildEdgeHealthStatus(env);
   const saPhone = getSuperAdminPhoneEdge(env);
 
+  const ops=ownerOps?await health285(env):null;
   // 1. Live ping to Google Apps Script (verifies URL + CF_EDGE_SECRET match!)
   let gasCheck = { ok: false, latencyMs: 0, detail: "Not checked" };
   const t0 = Date.now();
   try {
     const res = await callAppsScriptBackend(gasUrl, {
       action: "superAdminDashboard",
+      ownerOps,
       edgeSecret: edgeSecret,
       adminPhone: saPhone,
       key: saPhone
     }, 15000);
     gasCheck.latencyMs = Date.now() - t0;
     if (res && res.status === "ok") {
+      if(ops&&res.ops285)ops.sheet=res.ops285;
       gasCheck.ok = true;
       gasCheck.detail = "Connected & CF_EDGE_SECRET matched (" + gasCheck.latencyMs + " ms)";
     } else {
@@ -970,10 +990,7 @@ async function buildFullSystemHealthReport(env, gasUrl, edgeSecret) {
   const ghBase = "https://raw.githubusercontent.com/sh491333-arch/pocketleads-ota/main/";
   const fetchGhManifest = async (fileName, chName) => {
     try {
-      const r = await fetch(ghBase + fileName + "?t=" + Date.now(), {
-        headers: { "User-Agent": "PocketLeads-Edge-Worker/10.26.08", "Cache-Control": "no-cache" },
-        cf: { cacheTtl: 0 }
-      });
+      const r = await asset283(env,fileName,0);
       if (!r.ok) return { ok: false, detail: "HTTP " + r.status };
       const rawTxt = (await r.text()).replace(/^\uFEFF/, "").trim();
       const j = JSON.parse(rawTxt);
@@ -1064,6 +1081,7 @@ async function buildFullSystemHealthReport(env, gasUrl, edgeSecret) {
     overall: allCoreOk ? "ALL_SYSTEMS_OK" : "NEEDS_ATTENTION",
     qcScore: { passed: reqPassed, total: reqChecks.length, allChecks: qcChecks.length },
     qcChecks,
+    ...(ownerOps?{ops}:{}),
     appsScript: gasCheck,
     otaUpdateMode: (env && env.PL_KV) ? (String((await env.PL_KV.get("ota_delivery_mode_v1")) || "popup").toLowerCase() === "silent" ? "silent" : "popup") : "popup",
     lastPromote,
@@ -2032,8 +2050,7 @@ async function promoteBetaToLiveEdge(env, triggeredBy = "super_admin") {
   // 2. Pre-flight verify that ota-version-beta.json exists & has a valid SHA-256
   let betaMeta = null;
   try {
-    const betaUrl = "https://raw.githubusercontent.com/" + ghRepo + "/" + ghBranch + "/ota-version-beta.json?t=" + Date.now();
-    const br = await fetch(betaUrl, { cf: { cacheTtl: 0 } });
+    const br = await asset283(env,'ota-version-beta.json',0);
     if (!br.ok) {
       return { ok: false, statusCode: 400, reason: "beta_manifest_missing", message: "Beta manifest nahi mila (HTTP " + br.status + "). Pehle GitHub par naya update upload karke Beta build complete hone dein." };
     }
@@ -2321,7 +2338,7 @@ const DEFAULT_EDGE_APP_CONFIG = {
   },
   appSettings: {
     freeTrialCredits: 50,
-    supportWhatsApp: "919330165250",
+    supportWhatsApp: "91owner",
     minVersionCode: 200,
     forceUpdate: false
   },
@@ -2682,7 +2699,52 @@ let edgeWaPoolCache = { pool: [], expiresAt: 0 }; // Shared Edge RAM WhatsApp ke
 const edgePhoneDirectory = new Map(); // phone10 -> { key, row, active, licenceStatus, validityActive, validityExpired, expiryDate, userName, supportEmail }
 let edgePhoneMirrorMeta = { loadedAt: 0, expiresAt: 0, textplateApiKey: "", textplateTemplateId: "" };
 const edgeOtpResendCooldown = new Map(); // phone10 -> cooldownUntilMs
-const edgeOtpAttempts = new Map();       // nonce -> attemptsCount
+async function count283(env,id,n,max){
+ if(!env.DB)return null;
+ return stmt(env.DB,'INSERT INTO pl_config(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=CAST(v AS INTEGER)+excluded.v WHERE CAST(v AS INTEGER)<? RETURNING v',id,n,max).first();
+}
+async function otp283(env,p,valid){
+ if(!env.PL_KV||!env.DB)return 0;
+ const key='guard:'+Math.ceil(p.e/1000)+':otp:'+p.n;
+ if(Number(await env.PL_KV.get(key))>=OTP_MAX_ATTEMPTS)return 0;
+ const row=await count283(env,key,valid?OTP_MAX_ATTEMPTS:1,OTP_MAX_ATTEMPTS);
+ if(!row)return 0;
+ try{await env.PL_KV.put(key,String(row.v),{expirationTtl:600})}catch(_){}
+ return Number(row.v);
+}
+async function ip283(request,env,secret,kind,limit,sec){
+ const ip=request.headers.get('CF-Connecting-IP')||'unknown';
+ const bucket=(Math.floor(Date.now()/1000/sec)+1)*sec;
+ return count283(env,'guard:'+bucket+':'+kind+':'+await hmacSha256HexEdge(secret,ip),1,limit);
+}
+async function captcha283(request,env,p){
+ if(!env.TURNSTILE_SECRET||!env.TURNSTILE_HOSTS)return false;
+ const response=String(p.turnstileToken||p['cf-turnstile-response']||'');
+ if(!response||response.length>2048)return false;
+ const r=await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify',{method:'POST',body:new URLSearchParams({secret:env.TURNSTILE_SECRET,response,remoteip:request.headers.get('CF-Connecting-IP')||''})});
+ if(!r.ok)return false;
+ const x=await r.json();
+ return x.success===true&&x.action==='trial'&&env.TURNSTILE_HOSTS.split(',').map(v=>v.trim()).includes(x.hostname);
+}
+function window283(k){return 'guard:'+(Math.floor(Date.now()/3600000)+1)*3600+':returns:'+k}
+async function permit283(env,k,dev,a){
+ if(!a||!a.enabled||!a.unlimited&&a.balance<1||JSON.parse(a.profile).scraping===false)return jsonResponse({status:'denied'},403);
+ const id='probe:'+crypto.randomUUID(),t=Date.now();
+ const row=await stmt(env.DB,'SELECT v FROM pl_config WHERE k=?',window283(k)).first();
+ if(!a.unlimited&&Number(row?.v||0)>=Number(env.MAX_UNCONFIRMED_RESULTS||2000))return jsonResponse({status:'review',message:'Too many unconfirmed results. Retry next hour or contact support.'},429);
+ const hold=await stmt(env.DB,"INSERT INTO pl_events(id,k,device,qty,created,until_ms) SELECT ?,k,?,1,?,? FROM pl_accounts WHERE k=? AND enabled=1 AND (unlimited=1 OR balance>(SELECT COALESCE(SUM(qty),0) FROM pl_events WHERE k=? AND settled IS NULL AND until_ms>?)) AND (SELECT COUNT(*) FROM pl_events WHERE k=? AND settled IS NULL AND until_ms>? AND id LIKE 'probe:%')<16 RETURNING id",id,dev,t,t+90000,k,k,t,k,t).first();
+ return hold?jsonResponse({status:'ok',permit:id}):jsonResponse({status:'busy',message:'Insufficient free credit or pending requests'},409);
+}
+async function claim283(env,k,d,id){
+ if(!/^probe:[a-f0-9-]{36}$/.test(id))return false;
+ return !!await stmt(env.DB,"UPDATE pl_events SET saved=0 WHERE id=? AND k=? AND device=? AND qty=1 AND saved IS NULL AND settled IS NULL AND until_ms>? AND EXISTS(SELECT 1 FROM pl_accounts WHERE k=? AND enabled=1 AND (balance>0 OR unlimited=1)) RETURNING id",id,k,d,Date.now(),k).first();
+}
+async function finish283(env,k,id,n){
+ const ops=[stmt(env.DB,'DELETE FROM pl_events WHERE id=? AND k=? AND saved=0 AND settled IS NULL',id,k)];
+ if(n>0)ops.push(stmt(env.DB,'INSERT INTO pl_config(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=CAST(v AS INTEGER)+excluded.v',window283(k),n));
+ await env.DB.batch(ops);
+}
+
 const edgeUsedOtpNonces = new Map();     // nonce -> expiresAtMs
 // Autopilot Central API Pool Caches (80% warning & 100% auto-shift in Cloudflare Edge RAM!)
 let edgeCentralPools = {};               // provider -> Array<{ id, row, apiKey, usage, limit, pool }>
@@ -2695,15 +2757,15 @@ const CORS_HEADERS = {
   "X-Frame-Options": "DENY",
   "Referrer-Policy": "no-referrer",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Accept, Authorization, X-Requested-With, X-Admin-Token, X-Super-Admin-Token, X-Session-Token",
+  "Access-Control-Allow-Headers": "Content-Type, Accept, Authorization, X-Requested-With, X-Admin-Token, X-Super-Admin-Token, X-Session-Token, X-PL-Phone, X-PL-Device",
   "Cache-Control": "no-store, no-cache, must-revalidate"
 };
 
 function jsonResponse(obj, status = 200) {
   const payload = Object.assign({}, obj || {}, {
     backend: "PocketLeadsBackend",
-    version: obj?.version || "10.28.0",
-    workerVersion:"10.28.0",
+    version: obj?.version || "10.28.6",
+    workerVersion:"10.28.6",
     edgeAccelerated: true
   });
   return new Response(JSON.stringify(payload), {
@@ -3092,10 +3154,76 @@ async function flushEdgeDeltaToGas(gasUrl, edgeSecret, normKey, kh) {
 
 
 // Bound cold session reads across isolates. Lease expires if the isolate stops.
+// The session cache is only reachable after D1 has rechecked this device, session token and account.
+const utf281=new TextEncoder();
+async function sessionKey281(secret){
+  const bytes=await crypto.subtle.digest('SHA-256',utf281.encode('PocketLeads/session/1/'+secret));
+  return crypto.subtle.importKey('raw',bytes,{name:'AES-GCM'},false,['encrypt','decrypt']);
+}
+async function readProfile281(env,secret,key,device,force){
+  const auth=env.verifiedSession;
+  if(!auth||auth.key!==key||auth.device!==device)return null;
+  const id=await hmacSha256Base64UrlEdge(secret,JSON.stringify(['profile-v1',key,device]));
+  const epoch=(await env.DB.prepare("SELECT v FROM pl_config WHERE k='api_epoch'").first())?.v||'initial';
+  const binding=await hmacSha256Base64UrlEdge(secret,JSON.stringify([id,epoch,auth.token,auth.rev]));
+  const now=Date.now();
+  const local=edgeSessions.get(key+'|'+device);
+  const ctx={id,binding,epoch};
+  if(!force&&local?.binding===binding&&local.expiresAt>now)return {...ctx,record:local};
+  if(force){edgeSessions.delete(key+'|'+device);await stmt(env.DB,'DELETE FROM pl_api_cache WHERE id=?',id).run();return ctx;}
+  const row=await stmt(env.DB,'SELECT payload,expires FROM pl_api_cache WHERE id=? AND expires>?',id,now).first();
+  if(!row)return ctx;
+  try{
+    const raw=Uint8Array.from(atob(row.payload),x=>x.charCodeAt(0));
+    const data=await crypto.subtle.decrypt({name:'AES-GCM',iv:raw.slice(0,12),additionalData:utf281.encode(binding+'|'+row.expires)},await sessionKey281(secret),raw.slice(12));
+    const sess=JSON.parse(new TextDecoder().decode(data));
+    if(sess.status==='ok'&&sess.licenceKey===key&&sess.deviceId===device)return {...ctx,record:{sess,binding,expiresAt:row.expires}};
+  }catch(_){/* rotated session or unusable record: refresh with the authority */}
+  return ctx;
+}
+async function writeProfile281(env,secret,ctx,record){
+  const plain=utf281.encode(JSON.stringify(record.sess));
+  if(plain.length>60000)return;
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const blob=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:utf281.encode(ctx.binding+'|'+record.expiresAt)},await sessionKey281(secret),plain);
+  const bytes=new Uint8Array(12+blob.byteLength);bytes.set(iv);bytes.set(new Uint8Array(blob),12);
+  let str='';for(let i=0;i<bytes.length;i+=4096)str+=String.fromCharCode(...bytes.subarray(i,i+4096));
+  await stmt(env.DB,`INSERT INTO pl_api_cache(id,expires,payload) VALUES(?,?,?)
+    ON CONFLICT(id) DO UPDATE SET expires=excluded.expires,payload=excluded.payload WHERE expires<excluded.expires`,ctx.id,record.expiresAt,btoa(str)).run();
+}
+async function verifiedProfile281(env,gasUrl,secret,key,device,force){
+  if(!env.verifiedSession||env.verifiedSession.key!==key||env.verifiedSession.device!==device)return {ok:false,errorResponse:{status:'denied'}};
+  let context;
+  try{context=await readProfile281(env,secret,key,device,force);}
+  catch(e){if(!/no such table: (main\.)?pl_api_cache/i.test(String(e)))throw e;}
+  const kh=key+'|'+device;
+  if(context?.record){
+    edgeSessions.set(kh,context.record);
+    return {ok:true,sess:{...structuredClone(context.record.sess),verifiedD1Profile:true}};
+  }
+  const response=await coldSession(env,gasUrl,{action:'cfEdgeSyncSession',edgeSecret:secret,key,deviceId:device});
+  if(response?.status!=='ok')return {ok:false,errorResponse:response||{status:'busy',message:'Session unavailable. Retry shortly.'}};
+  if((response.licenceKey&&response.licenceKey!==key)||(response.deviceId&&response.deviceId!==device))return {ok:false,errorResponse:{status:'denied'}};
+  const original=env.verifiedSession;
+  const latest=await scaleGuard(env,key,device,original.token);
+  if(!latest||original.rev!==env.verifiedSession.rev)return {ok:false,errorResponse:{status:latest&&!latest.unlimited&&latest.balance<=0?'credits_exhausted':'denied',message:'Session or balance changed. Refresh the account.'}};
+  Object.assign(original.account,latest);
+  if(context){
+    const epoch=(await env.DB.prepare("SELECT v FROM pl_config WHERE k='api_epoch'").first())?.v||'initial';
+    if(epoch!==context.epoch)return {ok:false,errorResponse:{status:'busy',message:'Settings changed. Retry shortly.'}};
+    const record={binding:context.binding,expiresAt:Date.now()+300000,sess:{...response,licenceKey:key,deviceId:device}};
+    await writeProfile281(env,secret,context,record).catch(()=>{});
+    if(edgeSessions.size>=1500)edgeSessions.delete(edgeSessions.keys().next().value);
+    edgeSessions.set(kh,record);
+  }
+  return {ok:true,sess:{...structuredClone(response),verifiedD1Profile:true}};
+}
+
 async function coldSession(env,gasUrl,payload){
   if(!scaleOn(env||{}))return callAppsScriptBackend(gasUrl,payload,20000);
   const id=crypto.randomUUID();
-  for(let attempt=0;attempt<14;attempt++){
+  const deadline=Date.now()+(env.sessionWaitMs||23000);
+  for(let attempt=0;attempt<18&&Date.now()<deadline;attempt++){
     const now=Date.now();
     const result=await stmt(env.DB,`INSERT INTO pl_slots(id,until_ms) SELECT ?,?
       WHERE (SELECT COUNT(*) FROM pl_slots WHERE until_ms>?)<12`,id,now+30000,now).run();
@@ -3103,11 +3231,13 @@ async function coldSession(env,gasUrl,payload){
       try{return await callAppsScriptBackend(gasUrl,payload,20000);}
       finally{await stmt(env.DB,'DELETE FROM pl_slots WHERE id=?',id).run().catch(()=>{});}
     }
-    await new Promise(resolve=>setTimeout(resolve,400+Math.floor(Math.random()*600)));
+    const delay=Math.min(1700,400+attempt*210)+Math.floor(Math.random()*430);
+    await new Promise(resolve=>setTimeout(resolve,Math.min(delay,Math.max(0,deadline-Date.now()))));
   }
-  return {status:'retry',message:'Account service busy. Retry shortly.'};
+  return {status:'busy',errorCode:'SESSION_QUEUE_BUSY',retryAfterMs:1500+Math.floor(Math.random()*1500),message:'Account service busy. Retry shortly.'};
 }
 async function ensureEdgeSession(gasUrl, edgeSecret, normKey, deviceId, forceRefresh = false,env) {
+  if(scaleOn(env||{}))return verifiedProfile281(env,gasUrl,edgeSecret,normKey,deviceId,forceRefresh);
   const kh = normKey + "|" + deviceId;
   let cached = edgeSessions.get(kh);
   if (forceRefresh || !cached || Date.now() > cached.expiresAt) {
@@ -3398,6 +3528,7 @@ function triggerCentralPoolAlertEdge(gasUrl, edgeSecret, ctx, apiId, provider, t
 }
 
 function getEffectiveProviderPoolEdge(sess, provider) {
+  if(sess?.verifiedD1Profile)return (sess.pools&&sess.pools[provider])||[];
   const isCentral = String((sess && sess.apiMode) || "").toLowerCase() === "central";
   if (isCentral && edgeCentralPools && Array.isArray(edgeCentralPools[provider]) && edgeCentralPools[provider].length) {
     return edgeCentralPools[provider];
@@ -3682,7 +3813,7 @@ async function createSignedOtpTokenEdge(secret, phone10, licenceKey, otpCode, de
   return { token: `${payloadB64}.${sig}`, nonce, expiresAt };
 }
 
-async function verifySignedOtpTokenEdge(secret, token, phone10, otpCode) {
+async function verifySignedOtpTokenEdge(secret, token, phone10, otpCode,env=null,purpose="") {
   const parts = String(token || "").split(".");
   if (parts.length !== 2) return { ok: false, reason: "invalid_otp_token", message: "Invalid OTP session. Please request a new OTP." };
   const [payloadB64, providedSig] = parts;
@@ -3704,18 +3835,23 @@ async function verifySignedOtpTokenEdge(secret, token, phone10, otpCode) {
   if (edgeUsedOtpNonces.has(payload.n)) {
     return { ok: false, reason: "otp_already_used", message: "This OTP was already used. Please request a new OTP." };
   }
-  const attempts = edgeOtpAttempts.get(payload.n) || 0;
-  if (attempts >= OTP_MAX_ATTEMPTS) {
-    return { ok: false, status: "rate_limited", reason: "otp_max_attempts", message: "Too many wrong OTP attempts. Please request a new OTP." };
-  }
+  if(purpose&&payload.d!==purpose)return {ok:false,reason:'wrong_device'};
   const computedHash = await hmacSha256HexEdge(secret, `otp:${phone10}:${otpCode}:${payload.n}:${payload.e}`);
-  if (!constantTimeEqualEdge(computedHash, payload.h)) {
-    const nextAttempts = attempts + 1;
-    edgeOtpAttempts.set(payload.n, nextAttempts);
-    if (edgeOtpAttempts.size > 3000) {
-      const oldest = edgeOtpAttempts.keys().next().value;
-      if (oldest) edgeOtpAttempts.delete(oldest);
-    }
+  const valid=constantTimeEqualEdge(computedHash,payload.h);
+  const nextAttempts=env?await otp283(env,payload,valid):1;
+  if(!nextAttempts)return {ok:false,status:'rate_limited',reason:'otp_max_attempts',message:'Request a new OTP.'};
+  if(!valid){
+
+
+
+
+
+
+
+
+
+
+
     return {
       ok: false,
       reason: "invalid_otp",
@@ -3821,7 +3957,7 @@ async function pushCounts(env,id){
   }while(cursor);
   return counts;
 }
-// PocketLeads 10.28.0. No user records or provider credentials in diagnostics.
+// PocketLeads 10.28.3. No user records or provider credentials in diagnostics.
 const scaleOn = env => String(env.PL_SCALE_ENABLED)==='1';
 const nightly=()=>new Date().toISOString().slice(0,10);
 const stmt=(db,sql,...values)=>db.prepare(sql).bind(...values);
@@ -3835,9 +3971,10 @@ async function scalePolicy(env){
   const stats=await stmt(env.DB,'SELECT kind,n FROM pl_usage WHERE day=?',day).all();
   const totals=Object.fromEntries(stats.results.map(x=>[x.kind,x.n]));
   const estimated=Object.entries(totals).filter(([k])=>k.startsWith('req:')).reduce((a,[,v])=>a+Number(v),0);
-  const high=estimated>=budget*.80;
+  const pressure=!paid&&((totals.observed_writes||0)>=80000||(totals.observed_reads||0)>=4000000||(totals.observed_calls||0)>=80000);
+  const high=pressure||estimated>=budget*.80;
   modeCache={day,expires:Date.now()+20000,plan:paid?'paid':'free',budget,estimated,totals,
-    manualNative:!!c.nativeOnly,nativeOnly:estimated>=budget || !!c.nativeOnly,lanes:high?1:2,batch:paid?10:6,parallel:high?1:paid?6:4,syncMinutes:paid?1:3};
+    manualNative:!!c.nativeOnly,nativeOnly:pressure||estimated>=budget || !!c.nativeOnly,lanes:high?1:2,batch:paid?10:6,parallel:high?1:paid?6:4,syncMinutes:paid?1:3};
   return modeCache;
 }
 function scaleSample(env,ctx,kind,n=1,rate=16){
@@ -3920,13 +4057,19 @@ function setWallet(out,a){
   }
   return out;
 }
+function boundSession(lock,device,token){
+  const id=String(device||'').trim(), session=String(token||'').trim();
+  if(!id||!session)return false;
+  return [...(lock?.mobile||[]),...(lock?.pc||[])].some(d=>d && d.deviceId===id && d.sessionToken===session);
+}
 async function scaleGuard(env,k,dev,token,settling=false){
   const a=await wallet(env,k);
   if(!a || !dev || !token)return null;
   const ban=await getBannedRegistryEdge(env);
   if(!settling&&(!a.enabled||ban.phones.includes(a.phone)||ban.devices.includes(dev)))return null;
   const lock=await getDeviceLockRecordEdge(env,a.phone);
-  if(![...lock.mobile,...lock.pc].some(d=>d.deviceId===dev && d.sessionToken===token))return null;
+  if(!boundSession(lock,dev,token))return null;
+  if(!settling)env.verifiedSession={key:k,device:dev,token,rev:lock.__rev||0,account:a};
   return a;
 }
 // A hold does not alter the balance. The two settlement writes run in one D1 transaction.
@@ -3934,10 +4077,11 @@ async function archiveSettled(db,now){
   // Identical ordered selections inside one atomic batch. A receipt conflict rolls back both statements.
   const due=' FROM pl_events WHERE settled IS NOT NULL AND settled<? ORDER BY settled,id LIMIT 500';
   const cutoff=now-30*86400000;
-  await db.batch([
+  const result=await db.batch([
     stmt(db,'INSERT INTO pl_receipts(id,k,device,qty,created,settled,saved,debit) SELECT id,k,device,qty,created,settled,saved,debit'+due,cutoff),
     stmt(db,'DELETE FROM pl_events WHERE id IN (SELECT id'+due+')',cutoff)
   ]);
+  return result[0].meta.changes||0;
 }
 async function rememberSchedule(db,snapshot,now){
   if(!db||!snapshot||!Number.isSafeInteger(snapshot.rev)||!Array.isArray(snapshot.items))return false;
@@ -3991,7 +4135,7 @@ async function scheduledFeed(env,gasUrl,edgeSecret,now,load=callAppsScriptBacken
 
 async function scaleCredit(env,k,device,p){
   const db=env.DB, now=Date.now(),id=String(p.eventId||'');
-  if(!id||id.length>240)return {status:'invalid'};
+  if(id.startsWith("probe:")||!id||id.length>240)return {status:'invalid'};
   const ttl=now+20*60000;
   if(p.action==='reserve'){
     const qty=p.qty;
@@ -4027,6 +4171,7 @@ async function scaleCredit(env,k,device,p){
     stmt(db,'SELECT saved,debit,settled FROM pl_events WHERE id=?',id),
     stmt(db,'SELECT balance,unlimited FROM pl_accounts WHERE k=?',k)
   ]);
+  if(results[0].meta.changes&&debit)await stmt(db,'UPDATE pl_config SET v=MAX(0,CAST(v AS INTEGER)-?) WHERE k=?',5*debit,window283(k)).run();
   const done=results[1].results[0],a=results[2].results[0];
   if(!done||done.settled===null||done.saved!==saved)return {status:'conflict',message:'Credit reconciliation required'};
   const dup=results[0].meta.changes===0;
@@ -4048,7 +4193,10 @@ async function scaleSync(env,gasUrl,edgeSecret){
       COALESCE(json_extract(profile,'$.rev'),0)<>? THEN 1 ELSE 0 END,
       next_sync=0 WHERE k=? AND applied<=?`,row.spent,row.spent,row.balance,row.rev,row.k,row.spent));
   }
-  if(updates.length)await db.batch(updates);
+  if(updates.length){
+    await db.batch(updates);
+    try{await stmt(db,"INSERT OR REPLACE INTO pl_config(k,v) VALUES('health_sync',?)",String(Date.now())).run();}catch{}
+  }
 }
 async function scaleAdmin(env,p,action,master,gasUrl,edgeSecret){
   if(!master)return jsonResponse({status:'denied'},403);
@@ -4111,7 +4259,7 @@ async function migratePushDevices(env){
 // Easy Setup is disabled in manual uploads. CI injects a short-lived digest, never a CF API credential.
 const setupProof='__PL_INSTALL_DIGEST__';
 const setupUntil=Number('__PL_INSTALL_UNTIL__');
-const setupDDL=["CREATE TABLE IF NOT EXISTS users (\n  phone10 TEXT PRIMARY KEY,\n  name TEXT DEFAULT '',\n  email TEXT DEFAULT '',\n  role TEXT DEFAULT 'user',\n  status TEXT DEFAULT 'active',\n  credits INTEGER DEFAULT 0,\n  unlimited INTEGER DEFAULT 0,\n  expires_at TEXT DEFAULT '',\n  api_mode TEXT DEFAULT 'central',\n  partner_phone TEXT DEFAULT '',\n  updated_at TEXT DEFAULT CURRENT_TIMESTAMP\n)", "CREATE TABLE IF NOT EXISTS credit_ledger (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  phone10 TEXT NOT NULL,\n  delta INTEGER NOT NULL,\n  reason TEXT DEFAULT '',\n  ref_id TEXT DEFAULT '',\n  created_at TEXT DEFAULT CURRENT_TIMESTAMP\n)", "CREATE INDEX IF NOT EXISTS idx_credit_ledger_phone ON credit_ledger(phone10, created_at)", "CREATE TABLE IF NOT EXISTS partner_slots (\n  partner_phone TEXT PRIMARY KEY,\n  partner_name TEXT DEFAULT '',\n  slots_available INTEGER DEFAULT 0,\n  slots_sold INTEGER DEFAULT 0,\n  updated_at TEXT DEFAULT CURRENT_TIMESTAMP\n)", "CREATE TABLE IF NOT EXISTS pending_manual_fulfillment (\n  payment_id TEXT PRIMARY KEY,\n  amount_paise INTEGER NOT NULL,\n  buyer_phone TEXT DEFAULT '',\n  buyer_email TEXT DEFAULT '',\n  reason TEXT NOT NULL,\n  notes_json TEXT DEFAULT '{}',\n  resolved INTEGER DEFAULT 0,\n  created_at TEXT DEFAULT CURRENT_TIMESTAMP\n)", "CREATE TABLE IF NOT EXISTS pl_accounts(\n k TEXT PRIMARY KEY, phone TEXT NOT NULL, enabled INTEGER NOT NULL, unlimited INTEGER NOT NULL,\n balance INTEGER NOT NULL CHECK(balance>=0), spent INTEGER NOT NULL DEFAULT 0, applied INTEGER NOT NULL DEFAULT 0,\n stamp INTEGER NOT NULL, profile TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 0, next_sync INTEGER NOT NULL DEFAULT 0)", "CREATE INDEX IF NOT EXISTS pl_due ON pl_accounts(dirty,next_sync)", "CREATE TABLE IF NOT EXISTS pl_events(\n id TEXT PRIMARY KEY,k TEXT NOT NULL,device TEXT NOT NULL,qty INTEGER NOT NULL,\n until_ms INTEGER NOT NULL,created INTEGER NOT NULL,settled INTEGER,saved INTEGER,debit INTEGER,\n CHECK(qty BETWEEN 0 AND 50000),CHECK(debit BETWEEN 0 AND saved),CHECK(saved BETWEEN 0 AND qty))", "CREATE INDEX IF NOT EXISTS pl_open ON pl_events(k,settled,until_ms)", "CREATE TABLE IF NOT EXISTS pl_devices(k TEXT PRIMARY KEY,rev INTEGER NOT NULL,doc TEXT NOT NULL)", "CREATE TABLE IF NOT EXISTS pl_push(id TEXT,kind TEXT,device TEXT,ts INTEGER NOT NULL,PRIMARY KEY(id,kind,device)) WITHOUT ROWID", "CREATE TABLE IF NOT EXISTS pl_config(k TEXT PRIMARY KEY,v TEXT NOT NULL)", "CREATE TABLE IF NOT EXISTS pl_usage(day TEXT,kind TEXT,n INTEGER NOT NULL,PRIMARY KEY(day,kind)) WITHOUT ROWID", "CREATE TABLE IF NOT EXISTS pl_partners(phone TEXT PRIMARY KEY,parent TEXT,slots INTEGER,sold INTEGER,creator TEXT,stamp INTEGER)", "CREATE TABLE IF NOT EXISTS pl_push_devices(id TEXT PRIMARY KEY,doc TEXT NOT NULL)", "CREATE INDEX IF NOT EXISTS pl_by_date ON pl_events(created)", "CREATE INDEX IF NOT EXISTS pl_phone ON pl_accounts(phone)", "CREATE TABLE IF NOT EXISTS pl_slots(id TEXT PRIMARY KEY,until_ms INTEGER NOT NULL)", "CREATE TABLE IF NOT EXISTS pl_receipts(\n id TEXT PRIMARY KEY,k TEXT NOT NULL,device TEXT NOT NULL,qty INTEGER NOT NULL,\n created INTEGER NOT NULL,settled INTEGER NOT NULL,saved INTEGER NOT NULL,debit INTEGER NOT NULL\n) WITHOUT ROWID", "CREATE INDEX IF NOT EXISTS pl_settled_date ON pl_events(settled,id) WHERE settled IS NOT NULL", "CREATE TABLE IF NOT EXISTS pl_schedule(singleton INTEGER PRIMARY KEY, rev INTEGER NOT NULL,checked INTEGER NOT NULL,items TEXT NOT NULL)", "CREATE TABLE IF NOT EXISTS pl_dispatch(id TEXT PRIMARY KEY, claimed INTEGER NOT NULL,state TEXT NOT NULL) WITHOUT ROWID", "CREATE INDEX IF NOT EXISTS pl_dispatch_date ON pl_dispatch(claimed)", "CREATE TRIGGER IF NOT EXISTS pl_receipt_guard BEFORE INSERT ON pl_events\nWHEN EXISTS(SELECT 1 FROM pl_receipts WHERE id=NEW.id)\nBEGIN\n SELECT RAISE(IGNORE);\nEND", "CREATE TRIGGER IF NOT EXISTS pl_on_settle AFTER UPDATE OF settled ON pl_events\nWHEN OLD.settled IS NULL AND NEW.settled IS NOT NULL\nBEGIN\n UPDATE pl_accounts SET balance=balance-NEW.debit,spent=spent+NEW.debit,dirty=1 WHERE k=NEW.k;\nEND"];
+const setupDDL=["CREATE TABLE IF NOT EXISTS users (\n  phone10 TEXT PRIMARY KEY,\n  name TEXT DEFAULT '',\n  email TEXT DEFAULT '',\n  role TEXT DEFAULT 'user',\n  status TEXT DEFAULT 'active',\n  credits INTEGER DEFAULT 0,\n  unlimited INTEGER DEFAULT 0,\n  expires_at TEXT DEFAULT '',\n  api_mode TEXT DEFAULT 'central',\n  partner_phone TEXT DEFAULT '',\n  updated_at TEXT DEFAULT CURRENT_TIMESTAMP\n)", "CREATE TABLE IF NOT EXISTS credit_ledger (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  phone10 TEXT NOT NULL,\n  delta INTEGER NOT NULL,\n  reason TEXT DEFAULT '',\n  ref_id TEXT DEFAULT '',\n  created_at TEXT DEFAULT CURRENT_TIMESTAMP\n)", "CREATE INDEX IF NOT EXISTS idx_credit_ledger_phone ON credit_ledger(phone10, created_at)", "CREATE TABLE IF NOT EXISTS partner_slots (\n  partner_phone TEXT PRIMARY KEY,\n  partner_name TEXT DEFAULT '',\n  slots_available INTEGER DEFAULT 0,\n  slots_sold INTEGER DEFAULT 0,\n  updated_at TEXT DEFAULT CURRENT_TIMESTAMP\n)", "CREATE TABLE IF NOT EXISTS pending_manual_fulfillment (\n  payment_id TEXT PRIMARY KEY,\n  amount_paise INTEGER NOT NULL,\n  buyer_phone TEXT DEFAULT '',\n  buyer_email TEXT DEFAULT '',\n  reason TEXT NOT NULL,\n  notes_json TEXT DEFAULT '{}',\n  resolved INTEGER DEFAULT 0,\n  created_at TEXT DEFAULT CURRENT_TIMESTAMP\n)", "CREATE TABLE IF NOT EXISTS pl_accounts(\n k TEXT PRIMARY KEY, phone TEXT NOT NULL, enabled INTEGER NOT NULL, unlimited INTEGER NOT NULL,\n balance INTEGER NOT NULL CHECK(balance>=0), spent INTEGER NOT NULL DEFAULT 0, applied INTEGER NOT NULL DEFAULT 0,\n stamp INTEGER NOT NULL, profile TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 0, next_sync INTEGER NOT NULL DEFAULT 0)", "CREATE INDEX IF NOT EXISTS pl_due ON pl_accounts(dirty,next_sync)", "CREATE TABLE IF NOT EXISTS pl_events(\n id TEXT PRIMARY KEY,k TEXT NOT NULL,device TEXT NOT NULL,qty INTEGER NOT NULL,\n until_ms INTEGER NOT NULL,created INTEGER NOT NULL,settled INTEGER,saved INTEGER,debit INTEGER,\n CHECK(qty BETWEEN 0 AND 50000),CHECK(debit BETWEEN 0 AND saved),CHECK(saved BETWEEN 0 AND qty))", "CREATE INDEX IF NOT EXISTS pl_window ON pl_events(k,until_ms)", "CREATE TABLE IF NOT EXISTS pl_api_cache(id TEXT PRIMARY KEY,expires INTEGER NOT NULL,payload TEXT NOT NULL) WITHOUT ROWID", "CREATE INDEX IF NOT EXISTS pl_api_expiry ON pl_api_cache(expires)", "CREATE TABLE IF NOT EXISTS pl_devices(k TEXT PRIMARY KEY,rev INTEGER NOT NULL,doc TEXT NOT NULL)", "CREATE TABLE IF NOT EXISTS pl_push(id TEXT,kind TEXT,device TEXT,ts INTEGER NOT NULL,PRIMARY KEY(id,kind,device)) WITHOUT ROWID", "CREATE TABLE IF NOT EXISTS pl_config(k TEXT PRIMARY KEY,v TEXT NOT NULL)", "CREATE TABLE IF NOT EXISTS pl_usage(day TEXT,kind TEXT,n INTEGER NOT NULL,PRIMARY KEY(day,kind)) WITHOUT ROWID", "CREATE TABLE IF NOT EXISTS pl_partners(phone TEXT PRIMARY KEY,parent TEXT,slots INTEGER,sold INTEGER,creator TEXT,stamp INTEGER)", "CREATE TABLE IF NOT EXISTS pl_push_devices(id TEXT PRIMARY KEY,doc TEXT NOT NULL)", "CREATE INDEX IF NOT EXISTS pl_by_date ON pl_events(created)", "CREATE INDEX IF NOT EXISTS pl_phone ON pl_accounts(phone)", "CREATE TABLE IF NOT EXISTS pl_slots(id TEXT PRIMARY KEY,until_ms INTEGER NOT NULL)", "CREATE TABLE IF NOT EXISTS pl_receipts(\n id TEXT PRIMARY KEY,k TEXT NOT NULL,device TEXT NOT NULL,qty INTEGER NOT NULL,\n created INTEGER NOT NULL,settled INTEGER NOT NULL,saved INTEGER NOT NULL,debit INTEGER NOT NULL\n) WITHOUT ROWID", "CREATE INDEX IF NOT EXISTS pl_settled_date ON pl_events(settled,id) WHERE settled IS NOT NULL", "CREATE TABLE IF NOT EXISTS pl_schedule(singleton INTEGER PRIMARY KEY, rev INTEGER NOT NULL,checked INTEGER NOT NULL,items TEXT NOT NULL)", "CREATE TABLE IF NOT EXISTS pl_dispatch(id TEXT PRIMARY KEY, claimed INTEGER NOT NULL,state TEXT NOT NULL) WITHOUT ROWID", "CREATE INDEX IF NOT EXISTS pl_dispatch_date ON pl_dispatch(claimed)", "CREATE TRIGGER IF NOT EXISTS pl_receipt_guard BEFORE INSERT ON pl_events\nWHEN EXISTS(SELECT 1 FROM pl_receipts WHERE id=NEW.id)\nBEGIN\n SELECT RAISE(IGNORE);\nEND", "CREATE TRIGGER IF NOT EXISTS pl_on_settle AFTER UPDATE OF settled ON pl_events\nWHEN OLD.settled IS NULL AND NEW.settled IS NOT NULL\nBEGIN\n UPDATE pl_accounts SET balance=balance-NEW.debit,spent=spent+NEW.debit,dirty=1 WHERE k=NEW.k;\nEND"];
 async function easyRequest(request,env,gasUrl,edgeSecret){
   if(request.method!=='POST'||!(Date.now()<setupUntil))return jsonResponse({status:'denied'},403);
   const token=request.headers.get('X-PL-Install')||'';
@@ -4198,7 +4346,7 @@ async function easyInstall(env,pull,verify=false){
     if(!active)await migratePushDevices(env);
     await check(false);
   }
-  return {status:'ok',version:'10.28.0',active,verified:rows.length,inserted:exists?0:rows.length};
+  return {status:'ok',version:'10.28.3',active,verified:rows.length,inserted:exists?0:rows.length};
 }
 
 // Owner-controlled cutover. Keep the raw bindings immutable and scope the mode to this invocation.
@@ -4217,6 +4365,7 @@ async function commercialEnv(source){
   if(state.active&&!db)throw Error('RESTORE_DB_BINDING');
   const env=Object.create(source);
   Object.defineProperties(env,{PL_SCALE_ENABLED:{value:state.active?'1':'0'},commercial:{value:{raw,state},writable:true}});
+  if(env.meter)env.meter.active=state.active;
   return env;
 }
 async function commercialWrite(env,next){
@@ -4231,10 +4380,12 @@ async function minuteTick(db){
   catch(e){if(/no such table: (main\.)?pl_config\b/i.test(String(e)))return 0;throw e;}
 }
 async function ensureCommercialSchema(db){
-  const version='10.28.0';
+  const version='10.28.3';
   const current=await db.prepare("SELECT v FROM pl_config WHERE k='commercial_schema'").first();
   if(current?.v===version)return;
-  await db.batch([...setupDDL.map(sql=>db.prepare(sql)),stmt(db,"INSERT OR REPLACE INTO pl_config VALUES('commercial_schema',?)",version)]);
+  const old=await db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='pl_open'").first();
+  const retire=old&&/^createindex(ifnotexists)?pl_openonpl_events\(k,settled,until_ms\)$/i.test(old.sql.replace(/\s/g,''))?[db.prepare('DROP INDEX IF EXISTS pl_open')]:[];
+  await db.batch([...setupDDL.map(sql=>db.prepare(sql)),...retire,stmt(db,"INSERT OR REPLACE INTO pl_config VALUES('commercial_schema',?)",version)]);
 }
 async function commercialAdmin(env,action,p,gasUrl,edgeSecret){
   const db=env.DB,{state}=env.commercial;
@@ -4245,10 +4396,11 @@ async function commercialAdmin(env,action,p,gasUrl,edgeSecret){
     const tick=db?await minuteTick(db):0;
     const ready=tick>0&&now-tick<240000;
     if(action==='superadminsetupstatus'){
+      if(env.meter)env.meter.show=true;
       const sample=scaleOn(env)?await scalePolicy(env):null;
       return jsonResponse({status:'ok',bound:!!db,active:state.active,paused:state.paused,cron:ready,
         lastCron:tick,verifiedAt:state.verifiedAt||0,accounts:state.accounts??null,locked:state.until>now,
-        estimate:sample?.estimated??null,budget:sample?.budget??null,version:'10.28.0'});
+        measured:sample?{reads:sample.totals.observed_reads||0,writes:sample.totals.observed_writes||0,calls:sample.totals.observed_calls||0,plan:sample.plan}:null,estimate:sample?.estimated??null,budget:sample?.budget??null,version:'10.28.3'});
     }
     if(!db)return fail('CONNECT_DB');
     if(!env.PL_KV||!edgeSecret||edgeSecret.length<8)return fail('CHECK_EXISTING_BINDINGS');
@@ -4301,7 +4453,68 @@ async function commercialAdmin(env,action,p,gasUrl,edgeSecret){
   }catch(e){const code=String(e.message||'');return fail(/^[A-Z_0-9]{3,64}$/.test(code)?code:'SETUP_CHECK_FAILED');}
 }
 
+// D1 operation metadata observed by this Worker. Buffer per isolate, so totals are lower bounds.
+const observations=new Map();
+function watchD1(env){
+  if(!env.DB)return env;
+  const db=env.DB,raw=new WeakMap(),local={reads:0,writes:0};
+  const observe=r=>{local.reads+=Number(r?.meta?.rows_read||0);local.writes+=Number(r?.meta?.rows_written||0);return r;};
+  function wrap(s){
+    const q={bind:(...x)=>wrap(s.bind(...x)),run:async()=>observe(await s.run()),all:async()=>observe(await s.all()),
+      first:async column=>{const row=(await q.all()).results[0];return row==null?null:column===undefined?row:row[column];}};
+    raw.set(q,s);return q;
+  }
+  const api={prepare:sql=>wrap(db.prepare(sql)),batch:async list=>(await db.batch(list.map(q=>raw.get(q)||q))).map(observe)};
+  const scoped=Object.create(env);
+  Object.defineProperties(scoped,{DB:{value:api},meter:{value:local}});
+  return scoped;
+}
+function saveObservations(env,ctx,scheduled=false){
+  if(!env.meter||!env.DB)return;
+  const day=nightly(),m=env.meter;
+  const a=observations.get(day)||{reads:0,writes:0,calls:0,at:Date.now()};
+  a.reads+=m.reads;a.writes+=m.writes;a.calls+=scheduled?0:1;
+  observations.set(day,a);
+  for(const [date,total] of observations){
+    if(date===day&&total.calls<128&&Date.now()-total.at<60000&&!m.show)continue;
+    observations.delete(date);
+    if(date<day&&Date.now()-total.at>86400000)continue;
+    const jobs=['reads','writes','calls'].map(k=>stmt(env.DB,"INSERT INTO pl_usage(day,kind,n) VALUES(?,?,?) ON CONFLICT(day,kind) DO UPDATE SET n=n+excluded.n",date,'observed_'+k,total[k]));
+    ctx.waitUntil(env.DB.batch(jobs).catch(()=>{}));
+  }
+}
+
 export default {
+  async fetch(request, env, ctx){
+    const scoped=watchD1(env);
+    try{
+      const res=await main281.fetch(request,scoped,ctx);
+      if(res?.status===403)localOps285.denied++;
+      if(res?.status===429)localOps285.limited++;
+      return res;
+    }
+    finally{if(scoped.meter?.active)saveObservations(scoped,ctx);}
+  },
+  async scheduled(event,env,ctx){
+    const scoped=watchD1(env);
+    try{return await main281.scheduled(event,scoped,ctx);}
+    finally{if(scoped.meter?.active)saveObservations(scoped,ctx,true);}
+  }
+};
+async function asset283(env,path,seconds){
+ const repo=String(env.OTA_GITHUB_REPO||'sh491333-arch/pocketleads-ota');
+ const branch=String(env.OTA_GITHUB_BRANCH||'main');
+ if(!/^[\w.-]+\/[\w.-]+$/.test(repo)||!(/^(?:ota-version(?:-beta)?\.json|PocketLeads-(?:beta|latest)\.zip|india-pincodes\.json|postcodes\/v1\/[A-Z]{2}\.bin)$/).test(path))throw Error('Asset not available');
+ const token=env.OTA_GITHUB_TOKEN;
+ const url=token?'https://api.github.com/repos/'+repo+'/contents/'+path+'?ref='+encodeURIComponent(branch):'https://raw.githubusercontent.com/'+repo+'/'+encodeURIComponent(branch)+'/'+path;
+ const opts=token?{headers:{Authorization:'Bearer '+token,'User-Agent':'PocketLeads-Edge',Accept:'application/vnd.github.raw+json'},redirect:'manual'}:{cf:{cacheTtl:seconds,cacheEverything:true}};
+ const r=await fetch(url,opts);return r.status>=300&&r.status<400?new Response(null,{status:502}):r;
+}
+function liveMeta283(meta){
+ if(meta?.channel==='live'){meta.url=meta.zipUrl=meta.proxyZipUrl;delete meta.zipFile;}
+ return meta;
+}
+const main281={
   async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -4309,11 +4522,22 @@ export default {
 
     const gasUrl = (env && env.GAS_BACKEND_URL) || DEFAULT_GAS_BACKEND_URL;
     const edgeSecret = getConfiguredEdgeSecret(env);
+    const gas283=(url,data,timeout)=>callAppsScriptBackend(url,{...data,edgeSecret},timeout);
 
     try {
       try{env=await commercialEnv(env);}
       catch(_){return jsonResponse({status:'error',message:'D1 connection unavailable. Check DB binding, quota and Worker logs. Extraction stopped.'},503);}
       const reqUrl = new URL(request.url);
+      if(reqUrl.pathname==='/ping')return Response.json({status:'ok'},{headers:CORS_HEADERS});
+      if(reqUrl.pathname==='/checkout'){
+        const page=String(env.RAZORPAY_PAGE||'');
+        if(!/^https:\/\/(?:rzp\.io|pages\.razorpay\.com|razorpay\.com|rzp\.co\.in)\/[^\s]+$/i.test(page))return new Response('Payment page unavailable. Please contact support.',{status:503});
+        return Response.redirect(page,302);
+      }
+      if(reqUrl.pathname==='/trial'){
+        if(!/^[\w-]+$/.test(env.TURNSTILE_SITE_KEY||''))return new Response('Trial setup pending',{status:503});
+        return new Response("<!doctype html><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>PocketLeads PRO</title><style>body{background:#10182a;color:white;font:16px system-ui;max-width:400px;margin:8vh auto;padding:20px}b{color:#ff933c}input,button{box-sizing:border-box;width:100%;padding:14px;margin:7px 0;border:0;border-radius:10px;font:inherit}button{background:#ff8936;font-weight:bold}</style><b>PocketLeads PRO</b><h1>Claim 1,000 Free Leads</h1><p>7 days \u2022 New accounts only</p><form><input name=\"name\" placeholder=\"Full name\" required minlength=\"2\"><input name=\"email\" placeholder=\"Email for your APK\" type=\"email\" required><input name=\"phone\" placeholder=\"India \u2022 10-digit mobile\" pattern=\"[6-9][0-9]{9}\" inputmode=\"tel\" required><div class=\"cf-turnstile\" data-sitekey=\"SITE_KEY\" data-action=\"trial\"></div><input hidden name=\"otp\" placeholder=\"6-digit OTP\" inputmode=\"numeric\"><button>Send OTP</button></form><p role=\"status\"></p><script src=\"https://challenges.cloudflare.com/turnstile/v0/api.js\" async defer></script><script>\nconst f=document.querySelector('form'),b=f.querySelector('button'),m=document.querySelector('[role=status]');let otpToken='';\nf.onsubmit=async e=>{e.preventDefault(); b.disabled=true;try{const data=Object.fromEntries(new FormData(f));data.action=otpToken?'websiteverifytrial':'websitesignupotp';data.otpToken=otpToken;\nconst r=await (await fetch('/exec',{method:'POST',body:JSON.stringify(data)})).json();m.textContent=r.message||r.status;\nif(r.otpToken){otpToken=r.otpToken;for(const i of f.querySelectorAll('input:not([hidden])'))i.readOnly=true;f.elements.otp.hidden=false;f.elements.otp.required=true;b.textContent='Verify & claim';}else if(r.status==='ok'){f.hidden=true;}else if(!otpToken)window.turnstile?.reset();\n}catch{m.textContent='Please check your connection.'}finally{b.disabled=false}};\n</script>\n".replace('SITE_KEY',env.TURNSTILE_SITE_KEY),{headers:{'content-type':'text/html;charset=utf-8','cache-control':'no-store','X-Frame-Options':'DENY'}});
+      }
       if(reqUrl.pathname==='/_pl_install'&&env.commercial.state.paused)return jsonResponse({status:'error',issue:'OWNER_MAINTENANCE'},409);
       if(reqUrl.pathname==='/_pl_install')return await easyRequest(request,env,gasUrl,edgeSecret);
       if (request.method === "GET" && (reqUrl.pathname.toLowerCase().endsWith("/health") || reqUrl.pathname.toLowerCase().endsWith("/health-ui"))) {
@@ -4391,7 +4615,8 @@ export default {
       }
       const params = await parseIncomingRequest(request);
       const action = normalizeAction(params.action || params.type || params.mode || "");
-      const normKey = normalizeLicenceKey(params.key || params.licenceKey || params.licenseKey || "");
+      if(action!=='superadminsystemhealth')delete params.ownerOps;
+      const normKey = normalizeLicenceKey(params.key || params.licenceKey || params.licenseKey || request.headers.get("X-PL-Phone") || "");
       // v10.26.01: Enforce server-side Edge Rate Limit & Anti-Brute-Force guard
       const rlCheck = await enforceEdgeRateLimitV1(request, env, action);
       if (rlCheck && rlCheck.blocked) {
@@ -4402,16 +4627,54 @@ export default {
           message: "Too many requests from your network. Please wait " + rlCheck.retryAfterSec + " seconds."
         }, 429);
       }
-      const deviceId = String(params.deviceId || params.installationId || params.ip || "").trim();
+      const deviceId = String(params.deviceId || params.installationId || params.ip || request.headers.get("X-PL-Device") || "").trim();
 
       const reqPath = new URL(request.url).pathname.toLowerCase();
       if(scaleOn(env)&&!env.DB) return jsonResponse({status:'error',message:'Missing DB binding'},503);
       const isScale=scaleOn(env),sessToken=String(request.headers.get('X-Session-Token')||params.sessionToken||'');
+      if(action==='sessioncheck286'){
+        const phone=normalizeIndianPhone10Edge(normKey);
+        if(request.method!=='POST'||!phone||!deviceId||!sessToken||!boundSession(await getDeviceLockRecordEdge(env,phone),deviceId,sessToken))
+          return jsonResponse({status:'unauthorized',reason:'session_invalid'},401);
+        const auth=await verifyStrictSessionEdge(env,phone,deviceId,sessToken);
+        if(!auth.ok)return jsonResponse({status:'denied',reason:'account_restricted'},403);
+        if(isScale){
+          const acct=await wallet(env,normKey);
+          if(!acct)return jsonResponse({status:'unavailable'},503);
+          if(!acct.enabled)return jsonResponse({status:'denied',reason:'account_restricted'},403);
+        }
+        return jsonResponse({status:'ok',verified286:true});
+      }
+      const protected283=['getsupporttickets','submitticket','partnerdashboard','partnerbuyslots','partnerverifypayment','partnercreatecustomer','partnerrenewcustomer','accountbootstrap','getlicencestatus','check','getnotifications','activate','release','postcodes','otazip'];
+      const gateway=!!edgeSecret&&constantTimeEqualEdge(String(params.edgeSecret||''),edgeSecret);
+      if(!gateway){delete params.paymentVerified;delete params.verifiedActor;delete params.verifiedAdmin;}
+      if(['websitecreatecustomer','partnerverifypayment'].includes(action)&&!gateway)return jsonResponse({status:'denied'},403);
+      if(action==='submitticket'&&!normalizeIndianPhone10Edge(params.phone||''))return jsonResponse({status:'invalid'},400);
+      if(protected283.includes(action)&&!(action==='otazip'&&params.channel==='beta')){
+        const phone=normalizeIndianPhone10Edge(normKey||params.phone||params.partnerPhone||'');
+        if(!phone||!deviceId||!sessToken||[params.partnerPhone,params.phone,params.userPhone].some(p=>p&&normalizeIndianPhone10Edge(p)!==phone))return jsonResponse({status:'unauthorized'},401);
+        const rec=await getDeviceLockRecordEdge(env,phone);
+        if(!boundSession(rec,deviceId,sessToken)||!(await verifyStrictSessionEdge(env,phone,deviceId,sessToken)).ok)return jsonResponse({status:'unauthorized'},401);
+        Object.assign(params,{key:phone,phone,deviceId});
+        if(action==='postcodes'){
+          const cc=String(params.cc||'IN').replace(/\?v=[a-f0-9]{12}$/,'');
+          if(!/^[A-Z]{2}$/.test(cc))return jsonResponse({status:'invalid'},400);
+          const path=cc==='IN'?'india-pincodes.json':'postcodes/v1/'+cc+'.bin';
+          const r=await asset283(env,path,86400);
+          return new Response(r.ok?r.body:null,{status:r.status,headers:{...CORS_HEADERS,'Content-Type':cc==='IN'?'application/json':'application/octet-stream','Cache-Control':'private, max-age=604800'}});
+        }
+      }
+      if(['verifyotp','sendotp'].includes(action)&&(!deviceId||deviceId.startsWith('web_signup')||action==='verifyotp'&&!params.otpToken))return jsonResponse({status:'invalid'},400);
+      if(action==='websitesignupotp'&&!await captcha283(request,env,params))return jsonResponse({status:'denied',message:'Complete the security check.'},403);
+      if(['sendotp','websitesignupotp'].includes(action)&&!await ip283(request,env,edgeSecret,'sms',12,600))return jsonResponse({status:'rate_limited'},429);
+
+
       if(env.commercial.state.paused&&(
-        ['providerproxy','beginextraction','getapiconfig','scalereserve','edgebatchenrichwebsites','superadminbulkbonus','superadmincreateuser','superadmindeleteuser','superadminupdateuser','superadmingrantpartnerslots','superadminpromotebetatolive','partnerrenewcustomer','partnercreatecustomer','createpartnercustomer','superadminscaleupdate'].includes(action)||
+        ['scalepermit','providerproxy','beginextraction','getapiconfig','scalereserve','edgebatchenrichwebsites','superadminbulkbonus','superadmincreateuser','superadmindeleteuser','superadminupdateuser','superadmingrantpartnerslots','superadminpromotebetatolive','partnerrenewcustomer','partnercreatecustomer','createpartnercustomer','superadminscaleupdate'].includes(action)||
         (action.startsWith('partner')&&action!=='partnerdashboard')||
         (env.commercial.state.until>Date.now()&&['cfedgepushfullmirror','superadminscalesync'].includes(action))
       ))return jsonResponse({status:'maintenance',message:'Maintenance in progress. Existing saves can sync. Retry extraction later.'},503);
+      if(action==='providerproxy'&&(!isScale||!normKey||!deviceId||!['scrappa','serper','googlemaps','numberchecker'].includes(normalizeProvider(params.provider||params.apiProvider))))return jsonResponse({status:'denied'},403);
       const kind=action==='providerproxy'?'provider':action==='edgebatchenrichwebsites'?'enrich':action.startsWith('scale')?'billing':'other';
       scaleSample(env,ctx,'req:'+kind);
       if(action==='scaleconfig'){
@@ -4419,17 +4682,25 @@ export default {
         const {plan,budget,lanes,parallel,batch,nativeOnly}=await scalePolicy(env);
         return jsonResponse({status:'ok',active:true,plan,lanes,parallel,batch,nativeOnly});
       }
+      if(action==='scalepermit'){
+        if(!isScale)return jsonResponse({status:'unavailable'},503);
+        const account=await scaleGuard(env,normKey,deviceId,sessToken);
+        if(!account)return jsonResponse({status:'denied',reason:'session_check_required'},403);
+        if(!account.unlimited&&account.balance<1)return jsonResponse({status:'credits_exhausted',message:'No available credits.'},403);
+        return permit283(env,normKey,deviceId,account);
+      }
       if(action==='scalereserve'||action==='scalesettle'){
         if(!isScale)return jsonResponse({status:'error',message:'Ledger unavailable'},503);
         const a=await scaleGuard(env,normKey,deviceId,sessToken,action==='scalesettle');
-        if(!a)return jsonResponse({status:'denied',message:'Check account sync and sign in again.'},403);
+        if(!a)return jsonResponse({status:'denied',reason:'session_check_required',message:'Check account sync and sign in again.'},403);
         if(action==='scalereserve' && JSON.parse(a.profile).scraping===false)return jsonResponse({status:'denied'},403);
         return jsonResponse(await scaleCredit(env,normKey,deviceId,{...params,action:action==='scalereserve'?'reserve':'settle'}));
       }
       let currentWallet=null;
       if(isScale && ['providerproxy','getapiconfig','beginextraction','finishproviderattempt','reportleadmetrics'].includes(action)){
+        env.sessionWaitMs=action==='providerproxy'?23000:12000;
         currentWallet=await scaleGuard(env,normKey,deviceId,sessToken);
-        if(!currentWallet)return jsonResponse({status:'denied',message:'Account, device or session unavailable. Refresh and sign in.'},403);
+        if(!currentWallet)return jsonResponse({status:'denied',reason:'session_check_required',message:'Account, device or session unavailable. Refresh and sign in.'},403);
         if(action==='providerproxy'&&JSON.parse(currentWallet.profile).scraping===false)return jsonResponse({status:'denied'},403);
         if(action==='reportleadmetrics' && params.deductUniqueCredit!==false && Number(params.creditToDeduct??params.rawUniqueAdded??params.uniqueAdded)>0){
           const id='legacy:'+normKey+':'+String(params.eventId||'');
@@ -4440,18 +4711,18 @@ export default {
         }
       }
       if (action === "ping" || action === "status" || action === "health" || reqPath.endsWith("/health") || reqPath.endsWith("/status") || reqPath.endsWith("/ping")) {
-        return jsonResponse({
-          status: "ok",
-          mode: "cloudflare_edge_v42",
-          backend: "PocketLeadsBackend",
-          version: "10.28.0",
-          secureProxy: true,
-          edgeWorker: true,
-          edgeAccelerated: true,
-          cachedUsers: edgeSessions.size,
-          cachedLiveCredits: edgeLiveCredits.size,
-          concurrencyTarget:50, testedCapacity:null, scaleEnabled:scaleOn(env)
-        });
+      return Response.json({status:'ok'},{headers:CORS_HEADERS});
+
+
+
+
+
+
+
+
+
+
+
       }
 
       if(action==='pushreceipt'){
@@ -4476,7 +4747,7 @@ export default {
           const sc = await verifyStrictSessionEdge(env, normKey, deviceId, enrSessTok);
           if(sc?.ok && enrSessTok && deviceId && normalizeIndianPhone10Edge(normKey)){
             const lock=await getDeviceLockRecordEdge(env,normKey);
-            enrAuthed=[...(lock?.mobile||[]),...(lock?.pc||[])].some(d=>d.deviceId===deviceId && d.sessionToken===enrSessTok);
+            enrAuthed=boundSession(lock,deviceId,enrSessTok);
           }
         }
         if (!enrAuthed) {
@@ -4625,6 +4896,7 @@ export default {
           };
         }
         if(isScale){
+          await stmt(env.DB,"INSERT OR REPLACE INTO pl_config VALUES('api_epoch',?)",crypto.randomUUID()).run();
           await importWallets(env,params.users,Number(params.syncedAt)||Date.now());
           await migratePushDevices(env);
         }
@@ -4676,7 +4948,7 @@ export default {
         if (!forceNotif && !reqUserPhone && cachedNotifications.data && Date.now() < cachedNotifications.expiresAt) {
           return jsonResponse(cachedNotifications.data);
         }
-        const notifRes = await callAppsScriptBackend(gasUrl, params, 15000);
+        const notifRes = await gas283(gasUrl, params, 15000);
         if (notifRes && notifRes.status === "ok") {
           const publicOnly = Array.isArray(notifRes.notifications) ? notifRes.notifications.filter(n => !n.isPrivate) : [];
           if (!reqUserPhone && !notifRes.hasPrivate) {
@@ -4715,7 +4987,7 @@ export default {
           active: lookup.entry.active !== false,
           validityActive: lookup.entry.validityActive !== false,
           validityExpired: !!lookup.entry.validityExpired,
-          expiryDate: lookup.entry.expiryDate || "",
+
           checkSource: lookup.source,
           elapsedMs: lookup.elapsedMs
         });
@@ -4764,7 +5036,7 @@ export default {
           return jsonResponse({ status: "error", message: smsRes.message || "Unable to send SMS OTP right now. Please try again." });
         }
 
-        const signed = await createSignedOtpTokenEdge(edgeSecret, phone10, phone10, otpCode, "web_signup");
+        const signed = await createSignedOtpTokenEdge(edgeSecret, phone10, phone10, otpCode, 'web_signup:'+await hmacSha256HexEdge(edgeSecret,JSON.stringify([name,email])));
         const webCdUntil = Date.now() + OTP_RESEND_COOLDOWN_MS;
           edgeOtpResendCooldown.set("web_" + phone10, webCdUntil);
           if (env && env.PL_KV && ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(kvPutJson(env, "otp_cd_web_" + phone10, { until: webCdUntil }, 60));
@@ -4788,7 +5060,7 @@ export default {
           return jsonResponse({ status: "invalid", message: "Please enter a valid 6-digit OTP." });
         }
 
-        const vRes = await verifySignedOtpTokenEdge(edgeSecret, otpToken, phone10, otpCode);
+        const vRes = await verifySignedOtpTokenEdge(edgeSecret, otpToken, phone10, otpCode,env,'web_signup:'+await hmacSha256HexEdge(edgeSecret,JSON.stringify([name,email])));
         if (!vRes.ok) {
           return jsonResponse({ status: vRes.status || "invalid", message: vRes.message || "Invalid or expired OTP." });
         }
@@ -4801,7 +5073,8 @@ export default {
           ctx.waitUntil(kvPutJson(env, "otp_used_" + vRes.nonce, { used: 1 }, 600));
         }
 
-        const createRes = await callAppsScriptBackend(gasUrl, {
+        if(!await ip283(request,env,edgeSecret,'trial',2,86400))return jsonResponse({status:'rate_limited',message:'Trial daily limit reached.'},429);
+        const createRes = await gas283(gasUrl, {
           action: "websiteCreateCustomer",
           edgeSecret: edgeSecret,
           customerName: name,
@@ -4815,6 +5088,7 @@ export default {
           return jsonResponse({ status: (createRes && createRes.status) || "error", message: (createRes && createRes.message) || "Could not create trial account." });
         }
 
+        if(isScale)await importWallets(env,{[phone10]:{phone:phone10,userName:name,active:true,availableCredit:1000,plan:"trial"}});
         // Cache new user in Edge phone directory so instant APK login works right away!
         edgePhoneDirectory.set(phone10, {
           key: phone10,
@@ -4845,7 +5119,7 @@ export default {
           return jsonResponse({ status: "invalid", message: "Please enter a valid 6-digit OTP." });
         }
 
-        const vRes = await verifySignedOtpTokenEdge(edgeSecret, otpToken, phone10, otpCode);
+        const vRes = await verifySignedOtpTokenEdge(edgeSecret, otpToken, phone10, otpCode,env);
         if (!vRes.ok) {
           return jsonResponse({ status: vRes.status || "invalid", message: vRes.message || "Invalid or expired OTP." });
         }
@@ -4927,7 +5201,7 @@ export default {
           return jsonResponse({
             status: entry.validityExpired ? "expired" : "invalid",
             reason: "licence_expired",
-            expiryDate: entry.expiryDate || "",
+
             supportEmail: entry.supportEmail || "",
             message: `This licence expired${entry.expiryDate ? " on " + entry.expiryDate : ""}. Please contact admin to renew.`
           });
@@ -4960,7 +5234,7 @@ export default {
         }
 
         if (ctx && typeof ctx.waitUntil === "function") {
-          ctx.waitUntil(callAppsScriptBackend(gasUrl, {
+          ctx.waitUntil(gas283(gasUrl, {
             action: "recordOtpSent",
             edgeSecret,
             phone: phone10
@@ -5000,7 +5274,7 @@ export default {
 
         // If client has an Edge-signed otpToken, verify instantaneously at Cloudflare Edge!
         if (otpToken) {
-          const vRes = await verifySignedOtpTokenEdge(edgeSecret, otpToken, phone10, otpCode);
+          const vRes = await verifySignedOtpTokenEdge(edgeSecret, otpToken, phone10, otpCode,env,deviceId);
           if (!vRes.ok) {
             return jsonResponse({
               status: vRes.status || "invalid",
@@ -5031,7 +5305,7 @@ export default {
           edgeBootstrapCache.delete(resolvedKey + "|" + deviceId);
 
           // Activate device using the EXISTING authoritative licence verification flow!
-          const actRes = await callAppsScriptBackend(gasUrl, {
+          const actRes = await gas283(gasUrl, {
             action: "activate",
             key: resolvedKey,
             deviceId,
@@ -5063,7 +5337,7 @@ export default {
                 const warmTok = actRes.adminToken;
                 ctx.waitUntil((async () => {
                   try {
-                    const freshSa = await callAppsScriptBackend(gasUrl, {
+                    const freshSa = await gas283(gasUrl, {
                       action: "superAdminDashboard",
                       key: saPhone,
                       adminPhone: saPhone,
@@ -5122,7 +5396,7 @@ export default {
         }
 
         // Fallback: if otpToken wasn't passed (e.g., OTP was sent via GAS fallback), forward to GAS verifyOtp
-        const gasVerifyRes = await callAppsScriptBackend(gasUrl, params, 25000);
+        const gasVerifyRes = await gas283(gasUrl, params, 25000);
         if (gasVerifyRes && gasVerifyRes.status === "ok") {
           const saPhone = getSuperAdminPhoneEdge(env);
           const appFlavor2 = String(params.appFlavor || "").trim().toLowerCase();
@@ -5204,7 +5478,7 @@ export default {
               routeOut.providerLabel = ncKey.providerHint === "cloud" ? "NumberChecker.cloud" : "NumberChecker";
               return jsonResponse(routeOut);
             }
-            const gasNc = await callAppsScriptBackend(gasUrl, params, 30000);
+            const gasNc = await gas283(gasUrl, params, 30000);
             return jsonResponse(gasNc);
           }
           const order = (desiredProv && desiredProv !== "auto")
@@ -5283,7 +5557,7 @@ export default {
         });
       }
 
-      if (action === "providerrequeststatus" || action === "reportapiusage" || action === "reportapifyusage") {
+      if (action === "providerrequeststatus" || action === "reportapiusage") {
         return jsonResponse({ status: action === "providerrequeststatus" ? "request_missing" : "ok", serverAccounted: true });
       }
 
@@ -5293,11 +5567,14 @@ export default {
 
       // 2A. Edge-Accelerated NumberChecker.cloud & NumberChecker.AI WhatsApp Verification Proxy
       if (action === "providerproxy" && provider === "numberchecker" && normKey && deviceId) {
+        if(!await claim283(env,normKey,deviceId,params.permit||''))return jsonResponse({status:'denied'},403);
+        try{
         const edgeStartMs = Date.now();
         let sRes = await ensureEdgeSession(gasUrl, edgeSecret, normKey, deviceId,false,env);
+        if(isScale&&!sRes.ok)return jsonResponse(sRes.errorResponse);
         let sess = sRes.ok ? sRes.sess : null;
         let ncKeyObj = sess ? selectHealthyPoolKeyEdge(sess, "numberchecker") : null;
-        if (!ncKeyObj && edgeWaPoolCache.pool.length && Date.now() < edgeWaPoolCache.expiresAt) {
+        if (!isScale && !ncKeyObj && edgeWaPoolCache.pool.length && Date.now() < edgeWaPoolCache.expiresAt) {
           ncKeyObj = edgeWaPoolCache.pool[0];
         }
         const sessionSyncMs = Date.now() - edgeStartMs;
@@ -5512,7 +5789,7 @@ export default {
                   if (defResp && defResp.ok && defResp.data && typeof defResp.data === "string" && !defResp.data.startsWith("PK\u0003\u0004")) {
                     items = parseNumberCheckerTextEdge(defResp.data);
                   } else if (!items.length) {
-                    const gasUnzip = await callAppsScriptBackend(gasUrl, params, 35000).catch(() => null);
+                    const gasUnzip = await gas283(gasUrl, params, 35000).catch(() => null);
                     if (gasUnzip && gasUnzip.status === "ok" && gasUnzip.data && Array.isArray(gasUnzip.data.items)) {
                       items = gasUnzip.data.items;
                     }
@@ -5565,7 +5842,7 @@ export default {
             let items = Array.isArray(statusObj.items) ? statusObj.items : [];
             if (taskStatus === "exported" && resultUrl && !items.length && !payload.skipDownload) {
               if (/\.(zip|xlsx)(\?|$)/i.test(resultUrl)) {
-                const gasUnzip = await callAppsScriptBackend(gasUrl, params, 25000);
+                const gasUnzip = await gas283(gasUrl, params, 25000);
                 if (gasUnzip && gasUnzip.status === "ok") return jsonResponse(gasUnzip);
               } else {
                 const dlResp = await fetchUpstreamProvider(resultUrl, { method: "GET", headers: { "X-API-Key": ncKeyObj.apiKey, "Authorization": "Bearer " + ncKeyObj.apiKey } });
@@ -5597,7 +5874,7 @@ export default {
             }
             if (!dlUrl) return jsonResponse({ status: "provider_error", httpStatus: 400, message: "result_url is required." });
             if (/\.(zip|xlsx)(\?|$)/i.test(dlUrl)) {
-              const gasUnzip = await callAppsScriptBackend(gasUrl, params, 25000);
+              const gasUnzip = await gas283(gasUrl, params, 25000);
               if (gasUnzip && gasUnzip.status === "ok") return jsonResponse(gasUnzip);
             }
             const dlResp = await fetchUpstreamProvider(dlUrl, { method: "GET", headers: { "Authorization": "Bearer " + ncKeyObj.apiKey, "X-API-Key": ncKeyObj.apiKey } });
@@ -5659,6 +5936,7 @@ export default {
             });
           }
         }
+        }finally{await finish283(env,normKey,params.permit,0)}
       }
 
       if (action === "providerproxy" && isEdgeSupportedProvider && normKey && deviceId) {
@@ -5681,7 +5959,7 @@ export default {
         }
 
         const isCentralUser = String(sess.apiMode || "").toLowerCase() === "central";
-        if (isCentralUser && (!edgeCentralPools || !edgeCentralPools[provider] || !edgeCentralPools[provider].length)) {
+        if (isCentralUser && !sess.verifiedD1Profile && (!edgeCentralPools || !edgeCentralPools[provider] || !edgeCentralPools[provider].length)) {
           await ensureEdgePhoneMirror(gasUrl, edgeSecret, ctx, false);
         }
         const rawPool = getEffectiveProviderPoolEdge(sess, provider);
@@ -5749,6 +6027,9 @@ export default {
           cap = Math.max(1, Math.floor(liveCred));
         }
 
+        if(!await claim283(env,normKey,deviceId,params.permit||''))return jsonResponse({status:'denied',message:'Search reservation required.'},403);
+        let returned283=0;
+        try{
         const maxKeyTries = params.autoRotateKey ? Math.min(5, pool.length) : 1;
         let chosen = pool[cursor % pool.length];
         let response = null;
@@ -5758,7 +6039,14 @@ export default {
         for (let kt = 0; kt < maxKeyTries; kt++) {
           chosen = pool[(cursor + kt) % pool.length];
           const spec = buildProviderRequestSpec(provider, params.operation, params.payload, chosen.apiKey, cap);
-          response = await fetchUpstreamProvider(spec.url, spec.options);
+          const started285=Date.now();
+          try{response = await fetchUpstreamProvider(spec.url, spec.options);}
+          finally{localOps285.tries++;localOps285.ms+=Date.now()-started285;}
+          if(response?.ok)localOps285.ok++;
+          if(chosen.limit>0&&chosen.limit<UNLIMITED_USAGE_LIMIT&&Number.isFinite(Number(chosen.usage))){
+            localOps285.remaining=Math.max(0,chosen.limit-Number(chosen.usage)-1);
+            localOps285.at=Date.now();
+          }else{delete localOps285.remaining;delete localOps285.at;}
           totalAttempts++;
           if (response && response.ok) break;
           lastCode = classifyProviderFailure(response);
@@ -5787,7 +6075,7 @@ export default {
           }
           const cleanMsg = redactSecret(response && response.message, chosen.apiKey);
           if (ctx && typeof ctx.waitUntil === "function") {
-            ctx.waitUntil(callAppsScriptBackend(gasUrl, {
+            ctx.waitUntil(gas283(gasUrl, {
               action: "logApiError",
               key: normKey,
               deviceId,
@@ -5823,6 +6111,7 @@ export default {
         let counted;
         try {
           counted = trimAndCountProviderResults(provider, params.operation, response.data, cap, params.payload);
+          returned283=Math.max(0,Number(counted.count)||0);
         } catch (e) {
           return jsonResponse({
             status: "provider_error",
@@ -5870,6 +6159,7 @@ export default {
           returnedResultCount: counted.count,
           account: outSnap
         });
+        }finally{await finish283(env,normKey,params.permit,returned283)}
       }
 
       // 3. Instant Edge Deduplicated Error Logging (0ms response + background flush)
@@ -5878,7 +6168,7 @@ export default {
         const lastLogAt = edgeErrorLogDedup.get(dedupKey) || 0;
         if (Date.now() - lastLogAt > 240000 && ctx && typeof ctx.waitUntil === "function") {
           edgeErrorLogDedup.set(dedupKey, Date.now());
-          ctx.waitUntil(callAppsScriptBackend(gasUrl, params, 15000).catch(() => null));
+          ctx.waitUntil(gas283(gasUrl, params, 15000).catch(() => null));
         }
         return jsonResponse({ status: "ok", edgeLogged: true });
       }
@@ -5897,7 +6187,7 @@ export default {
           mergedParams.edgeDelta = pendingDelta;
           edgeMetricsDeltas.delete(normKey);
         }
-        const metricRes=await callAppsScriptBackend(gasUrl,mergedParams,22000);
+        const metricRes=await gas283(gasUrl,mergedParams,22000);
         if(metricRes?.status==='ok' && !metricRes.duplicateEvent && metricRes.creditDeducted>0)
           await recordCreditBurn7dKv(env,ctx,normKey,metricRes.creditDeducted,normKey);
         if(metricRes?.account && Number.isFinite(Number(metricRes.account.availableCredit)))edgeLiveCredits.set(normKey,Number(metricRes.account.availableCredit));
@@ -5925,7 +6215,7 @@ export default {
             cachedBoot.syncedAt = nowMs;
             ctx.waitUntil((async () => {
               try {
-                const freshRes = await callAppsScriptBackend(gasUrl, params, 20000);
+                const freshRes = await gas283(gasUrl, params, 20000);
                 if (freshRes && freshRes.status === "ok") {
                   const rawAvail = (freshRes.account && freshRes.account.availableCredit !== undefined)
                     ? freshRes.account.availableCredit
@@ -5976,7 +6266,7 @@ export default {
             return jsonResponse(chCache.data);
           }
           try {
-            const ghRes = await fetch(rawBase + "/" + metaFile + "?t=" + nowMs, { cf: { cacheTtl: 60 } });
+            const ghRes = await asset283(env,metaFile,60);
             if (ghRes.ok) {
               const meta = await ghRes.json();
               const savedMode = (env && env.PL_KV) ? String((await env.PL_KV.get("ota_delivery_mode_v1")) || "popup").trim().toLowerCase() : "popup";
@@ -5986,6 +6276,7 @@ export default {
               meta.apkDownloadUrl = (channel === "beta")
                 ? ("https://github.com/" + ghRepo + "/releases/download/beta-latest/PocketLeads-Admin-Beta.apk?v=" + encodeURIComponent(String(meta.versionCode || meta.version || nowMs)))
                 : (reqUrl.origin + "/download/apk?fresh=1&v=" + encodeURIComponent(String(meta.versionCode || meta.version || nowMs)));
+              liveMeta283(meta);
               edgeOtaMetaCacheByChannel[channel] = { data: meta, expiresAt: nowMs + 60000 };
               if (env && env.PL_KV && ctx && typeof ctx.waitUntil === "function") {
                 ctx.waitUntil(kvPutJson(env, "ota_meta_" + channel + "_v1", meta, 86400));
@@ -5995,16 +6286,16 @@ export default {
           } catch (_) {}
           // Graceful PL_KV fallback if GitHub Raw is temporarily unreachable
           const kvMeta = (env && env.PL_KV) ? await kvGetJson(env, "ota_meta_" + channel + "_v1") : null;
-          if (kvMeta) return jsonResponse(kvMeta);
+          if (kvMeta) return jsonResponse(liveMeta283(kvMeta));
           return jsonResponse({ status: "error", message: "OTA version unavailable for channel: " + channel }, 502);
         }
-        const zipRes = await fetch(rawBase + "/" + zipFile + "?t=" + Math.floor(Date.now() / 60000), { cf: { cacheTtl: 120 } });
+        const zipRes = await asset283(env,zipFile,120);
         if (!zipRes.ok) return new Response("OTA ZIP unavailable", { status: 502, headers: CORS_HEADERS });
         return new Response(zipRes.body, {
           status: 200,
           headers: Object.assign({}, CORS_HEADERS, {
             "Content-Type": "application/zip",
-            "Cache-Control": channel==="beta"?"private, no-store":"public, max-age=120",
+            "Cache-Control": "private, no-store",
             "X-PocketLeads-OTA-Channel": channel
           })
         });
@@ -6101,7 +6392,6 @@ export default {
                 return jsonResponse({ status: "unauthorized", registered: false, message: "Session verification required to unregister device." }, 401);
               }
               delete map[devId];
-              map[devId].updatedAt = new Date().toISOString();
             }
           } else {
             let nextPhone = normalizeIndianPhone10Edge(params.phone || normKey || "");
@@ -6117,7 +6407,7 @@ export default {
                 const sc = await verifyStrictSessionEdge(env, nextPhone, devId, rpSess);
                 if(sc?.ok && rpSess){
                   const lock=await getDeviceLockRecordEdge(env,nextPhone);
-                  rpOk=[...(lock?.mobile||[]),...(lock?.pc||[])].some(d=>d.sessionToken===rpSess && d.deviceId===devId);
+                  rpOk=boundSession(lock,devId,rpSess);
                 }
               }
               if(!rpOk)return jsonResponse({status:"unauthorized"},401);
@@ -6144,12 +6434,12 @@ export default {
           if (changed && ctx && typeof ctx.waitUntil === "function") {
             if(isScale)await scaleRegister(env,devId,map[devId]);
             else ctx.waitUntil(kvPutJson(env, "push_devices_v1", map, 30 * 86400));
-            ctx.waitUntil(callAppsScriptBackend(gasUrl, {...params,sessionToken:"",adminToken:"",edgeSecret}, 15000).catch(() => {}));
+            ctx.waitUntil(gas283(gasUrl, {...params,sessionToken:"",adminToken:"",edgeSecret}, 15000).catch(() => {}));
           }
         }
         if (!devId) return jsonResponse({ status: "invalid", registered: false, message: "deviceId required" }, 400);
         if (!env || !env.PL_KV) {
-          const gasReg = await callAppsScriptBackend(gasUrl, params, 15000).catch(() => null);
+          const gasReg = await gas283(gasUrl, params, 15000).catch(() => null);
           if (gasReg && gasReg.status === "ok") return jsonResponse({ status: "ok", deviceId: devId, registered: action === "registerpushdevice" });
           return jsonResponse({ status: "retry", deviceId: devId, registered: false, reason: "storage_unavailable" }, 503);
         }
@@ -6171,7 +6461,7 @@ export default {
           }
         }
         if (!rawList) {
-          const gRes = await callAppsScriptBackend(gasUrl, { action: "getPhonePush", edgeSecret: edgeSecret }, 15000);
+          const gRes = await gas283(gasUrl, { action: "getPhonePush", edgeSecret: edgeSecret }, 15000);
           rawList = (gRes && Array.isArray(gRes.pushes)) ? gRes.pushes : [];
           edgePhonePushCache = { data: rawList, expiresAt: nowMs + 45000 };
           if (env && env.PL_KV && ctx && typeof ctx.waitUntil === "function") {
@@ -6186,7 +6476,7 @@ export default {
           const sc = await verifyStrictSessionEdge(env, reqPhone, deviceId, gpSess);
           if(sc?.ok && gpSess && deviceId){
             const lock=await getDeviceLockRecordEdge(env,reqPhone);
-            gpPhoneAuthed=gpSessionConfirmed=[...(lock?.mobile||[]),...(lock?.pc||[])].some(d=>d.sessionToken===gpSess && d.deviceId===deviceId);
+            gpPhoneAuthed=gpSessionConfirmed=boundSession(lock,deviceId,gpSess);
           }
         }
         const due = rawList.filter(p => {
@@ -6236,7 +6526,7 @@ export default {
             return jsonResponse(kvBc);
           }
         }
-        const bcRes = await callAppsScriptBackend(gasUrl, { action: "getBroadcastBanner" }, 15000);
+        const bcRes = await gas283(gasUrl, { action: "getBroadcastBanner" }, 15000);
         if (bcRes && bcRes.status === "ok") {
           edgeBroadcastCache = { data: bcRes, expiresAt: nowMs + 60000 };
           if (env && env.PL_KV && ctx && typeof ctx.waitUntil === "function") {
@@ -6285,7 +6575,7 @@ export default {
         // v10.26.10: Strict Server-Side Granular Permission Enforcement for Co-Admins
         if (!tokVer.isMasterOwner) {
           if (action === "superadminmanagecoadmins" || action === "superadminrevokealltokens") {
-            return jsonResponse({ status: "denied", reason: "master_owner_only", message: "Only Master Owner (9330165250) can perform this action." }, 403);
+            return jsonResponse({ status: "denied", reason: "master_owner_only", message: "Only Master Owner (owner) can perform this action." }, 403);
           }
           const reqPerm = COADMIN_ACTION_PERM_MAP[action];
           if (reqPerm && !(action==="superadminsystemhealth" && tokVer.permissions?.includes("promote_ota")) && !(Array.isArray(tokVer.permissions) && tokVer.permissions.includes(reqPerm))) {
@@ -6318,7 +6608,7 @@ export default {
             const {token,nonce}=await createSignedOtpTokenEdge(k,p,'',code,'qc');
             try {return (await verifySignedOtpTokenEdge(k,token,p,code)).ok &&
               (await verifySignedOtpTokenEdge(k,token,p,'425101')).reason==='invalid_otp' &&
-              !(await verifySignedOtpTokenEdge(k,token+'x',p,code)).ok;} finally {edgeOtpAttempts.delete(nonce);}
+              !(await verifySignedOtpTokenEdge(k,token+'x',p,code)).ok;} finally {edgeUsedOtpNonces.delete(nonce);}
           });
           await probe('Email and social parser',()=>{
             const html='contact@orchidworks.in <a href="https://www.instagram.com/orchidworks/">Visit</a>';
@@ -6328,7 +6618,9 @@ export default {
           return jsonResponse({status:'ok',results});
         }
         if (action === "superadminsystemhealth") {
-          const healthReport = await buildFullSystemHealthReport(env, gasUrl, edgeSecret);
+          const ownerOps=params.ownerOps===true||String(params.ownerOps)==='1';
+          if(ownerOps&&(!tokVer.isMasterOwner||request.method!=='POST'))return jsonResponse({status:'denied'},403);
+          const healthReport = await buildFullSystemHealthReport(env, gasUrl, edgeSecret,ownerOps);
           return jsonResponse({ status: "ok", health: Object.assign({ rateLimiterActive: !!(env && env.PL_KV) }, healthReport) }, 200);
         }
         if (action === "superadminpromotebetatolive") {
@@ -6342,10 +6634,10 @@ export default {
           const stRes = await checkPromoteStatusEdge(env);
           return jsonResponse(stRes, stRes.ok ? 200 : 502);
         }
-        // v10.26.10: Master Owner (9330165250) ONLY — Grant/Revoke Co-Admin Role for PocketLeads Admin APK
+        // v10.26.10: Master Owner (owner) ONLY — Grant/Revoke Co-Admin Role for PocketLeads Admin APK
         if (action === "superadminmanagecoadmins") {
           if (!tokVer.isMasterOwner) {
-            return jsonResponse({ status: "denied", message: "Only Master Owner (9330165250) can manage Admin Roles." }, 403);
+            return jsonResponse({ status: "denied", message: "Only Master Owner (owner) can manage Admin Roles." }, 403);
           }
           const sub = String(params.subAction || params.op || "list").trim().toLowerCase();
           let list = await getCoAdminsEdge(env);
@@ -6469,7 +6761,7 @@ export default {
           const reg=JSON.parse(JSON.stringify(await getBannedRegistryEdge(env)));
           reg.links=reg.links||{};
           const affectedDevices=await updateBanLinks(env,reg,p10,unban);
-          const saved = await callAppsScriptBackend(gasUrl,{action:'superAdminUpdateUser',targetPhone:p10,adminToken:suppliedToken,adminPhone:saPhone,key:saPhone,edgeSecret,banTransition:true,status:unban?'Active':'Banned'},20000);
+          const saved = await gas283(gasUrl,{action:'superAdminUpdateUser',targetPhone:p10,adminToken:suppliedToken,adminPhone:saPhone,key:saPhone,edgeSecret,banTransition:true,status:unban?'Active':'Banned'},20000);
           if(saved?.status!=='ok') return jsonResponse({status:'error',message:saved?.message||'Sheet status failed'},502);
           invalidateDashCaches(env,ctx,p10);
           clearUserEdgeCaches(p10);
@@ -6500,9 +6792,9 @@ export default {
           params.edgeSecret = edgeSecret;
           params.targetPhone = p10;
           // Try GAS delete; if GAS doesn't have delete handler yet, fall back to marking Deleted/Inactive + 0 credits
-          let delRes = await callAppsScriptBackend(gasUrl, params, 25000);
+          let delRes = await gas283(gasUrl, params, 25000);
           if (!delRes || delRes.status !== "ok") {
-            delRes = await callAppsScriptBackend(gasUrl, {
+            delRes = await gas283(gasUrl, {
               action: "superAdminUpdateUser",
               adminToken: suppliedToken,
               adminPhone: saPhone,
@@ -6538,7 +6830,7 @@ export default {
           let okCount = 0;
           for (const p10 of phones) {
             try {
-              const uRes = await callAppsScriptBackend(gasUrl, {
+              const uRes = await gas283(gasUrl, {
                 action: "superAdminUpdateUser",
                 adminToken: suppliedToken,
                 adminPhone: saPhone,
@@ -6588,7 +6880,7 @@ export default {
           delete params.imageData;
         }
 
-        const saRes = await callAppsScriptBackend(gasUrl, params, 28000);
+        const saRes = await gas283(gasUrl, params, 28000);
         if(action==='superadminlistphonepushes' && Array.isArray(saRes?.pushes) && env.PL_KV){
           if(isScale){
             const stats=await batchPushCounts(env,saRes.pushes).catch(()=>null);
@@ -6741,7 +7033,7 @@ export default {
             if (nowMs - cached.fetchedAt > 60000 && ctx && typeof ctx.waitUntil === "function") {
               ctx.waitUntil((async () => {
                 try {
-                  const fresh = await callAppsScriptBackend(gasUrl, params, 25000);
+                  const fresh = await gas283(gasUrl, params, 25000);
                   if (fresh && fresh.status === "ok") {
                     const t = Date.now();
                     const entry = { data: fresh, fetchedAt: t, expiresAt: t + 1800000 };
@@ -6754,7 +7046,7 @@ export default {
             return jsonResponse(Object.assign({}, cached.data, { cachedEdge: true }));
           }
         }
-        const pRes = await callAppsScriptBackend(gasUrl, params, 25000);
+        const pRes = await gas283(gasUrl, params, 25000);
         if (pPhone && pRes && pRes.status === "ok") {
           const t = Date.now();
           const entry = { data: pRes, fetchedAt: t, expiresAt: t + 1800000 };
@@ -6771,7 +7063,7 @@ export default {
         if (action === "partnercreatecustomer" && /trial/i.test(String(params.plan || params.validity || ""))) {
           return jsonResponse({ status: "denied", reason: "super_admin_only", message: "Free Trial is only available via Super Admin or Website." }, 403);
         }
-        const createRes = await callAppsScriptBackend(gasUrl, params, 28000);
+        const createRes = await gas283(gasUrl, params, 28000);
         if (createRes && createRes.status === "ok") {
           const pPhone = normalizeIndianPhone10Edge(normKey || params.phone || "");
           const custPhone = normalizeIndianPhone10Edge((createRes.customer && createRes.customer.phone10) || params.customerPhone || params.targetPhone || "");
@@ -6809,7 +7101,7 @@ export default {
         if (cachedT && cachedT.expiresAt > nowMs) {
           return jsonResponse(Object.assign({}, cachedT.data, { cachedEdge: true }));
         }
-        const tRes = await callAppsScriptBackend(gasUrl, params, 22000);
+        const tRes = await gas283(gasUrl, params, 22000);
         if (tRes && tRes.status === "ok") {
           edgeTicketsCache.set(normKey, { data: tRes, expiresAt: nowMs + 60000 });
         }
@@ -6845,7 +7137,7 @@ export default {
         if (!(edgeSecret && timingSafeEqualEdge(tktEdge, edgeSecret))) {
           const tktSess = String(params.sessionToken || request.headers.get("X-Session-Token") || "").trim();
           const tktTarget = normalizeIndianPhone10Edge(params.phone || normKey || "");
-          if (tktTarget) {
+          if(!tktTarget||!tktSess)return jsonResponse({status:"unauthorized"},401); {
             const sc = await verifyStrictSessionEdge(env, tktTarget, deviceId, tktSess);
             if (!sc.ok) return jsonResponse({ status: "unauthorized", message: sc.message || "Valid session required to submit ticket." }, 401);
           }
@@ -6858,7 +7150,10 @@ export default {
         edgeSessions.delete(normKey + "|" + deviceId);
         edgeBootstrapCache.delete(normKey + "|" + deviceId);
       }
-      const gasRes = await callAppsScriptBackend(gasUrl, params, 25000);
+      if(!gateway&&!protected283.includes(action)&&!['reportapiusage','reportleadmetrics','logapierror','getbroadcastbanner'].includes(action))return jsonResponse({status:'denied'},403);
+      if(!gateway&&!protected283.includes(action)&&action!=='getbroadcastbanner'&&!(await scaleGuard(env,normKey,deviceId,sessToken)))return jsonResponse({status:'denied'},403);
+      params.action=action;
+      const gasRes = await gas283(gasUrl, params, 25000);
       if (gasRes && normKey) {
         const rawAvail = (gasRes.account && gasRes.account.availableCredit !== undefined)
           ? gasRes.account.availableCredit
@@ -6918,8 +7213,18 @@ export default {
         if(scaleOn(env)&&!env.commercial.state.paused)await ensureCommercialSchema(env.DB);
       }
       if(env.commercial.state.until>Date.now())return;
+      if(scaleOn(env)&&new Date().getUTCMinutes()%10===7){
+        try{
+          await env.DB.prepare("DELETE FROM pl_api_cache WHERE id IN (SELECT id FROM pl_api_cache WHERE expires<=? ORDER BY expires LIMIT 500)").bind(Date.now()).run();
+          const paid=(await scalePolicy(env)).plan==='paid';
+          const use=(await scalePolicy(env)).totals;
+          const loops=paid?4:(use.observed_writes||0)>=80000?0:1;
+          await stmt(env.DB,"DELETE FROM pl_config WHERE k LIKE 'guard:%' AND CAST(substr(k,7,10) AS INTEGER)<?",Math.floor(Date.now()/1000)).run();
+          await stmt(env.DB,"DELETE FROM pl_events WHERE id LIKE 'probe:%' AND until_ms<?",Date.now()).run();
+          for(let i=0;i<loops;i++)if(await archiveSettled(env.DB,Date.now())<500)break;
+        }catch(_){console.warn('Cleanup pending');}
+      }
       if(env.DB && new Date().getUTCMinutes()===7){
-        if(scaleOn(env))await archiveSettled(env.DB,Date.now()).catch(()=>console.warn('Archive pending'));
         await stmt(env.DB,'DELETE FROM pl_dispatch WHERE claimed<?',Date.now()-604800000).run().catch(()=>{});
       }
       if(scaleOn(env) && edgeSecret){
@@ -7102,9 +7407,9 @@ async function handleRazorpayWebhookEdge(request, env, ctx, gasUrl, edgeSecret) 
       await env.PL_KV.put(lockKey, "1", { expirationTtl: 120 });
     }
     if (isPartnerSlotOrder) {
-      const minPaisePerSlot = 50000; // ₹500 minimum per partner slot
-      const maxPaidSlots = Math.floor(amountPaise / minPaisePerSlot);
-      if (maxPaidSlots < 1 || (partnerSlotsRequested > 0 && partnerSlotsRequested > maxPaidSlots)) {
+      // Exact wholesale plan map shared with the Sheet and partner order UI (paise).
+      const maxPaidSlots = ({602000:5,1204000:10,2408000:20})[amountPaise];
+      if (!Number.isSafeInteger(amountPaise)||!maxPaidSlots||(partnerSlotsRequested>0&&partnerSlotsRequested!==maxPaidSlots)) {
         rzpSeenRamV1.delete(paymentId);
         if (env && env.PL_KV) { try { await env.PL_KV.delete(lockKey); } catch (_) {} }
         if (ctx && typeof ctx.waitUntil === "function") {
@@ -7200,7 +7505,7 @@ async function handleDirectAppDownloadEdge(request, env, reqUrl) {
   const envId = String((env && (isExe ? env.GDRIVE_EXE_FILE_ID : env.GDRIVE_APK_FILE_ID)) || (isExe ? "1aNTcpFq9thtopptsQOJcFsZSGmiQzcNi" : "1nkNFvHMC7uwp65oAXvjq4inHddgB29eG")).trim();
   const fileId = envId;
   if (!fileId) {
-    return new Response("Download link not configured yet. Please contact support (+91 9330165250).", { status: 404 });
+    return new Response("Download link not configured yet. Please contact support.", { status: 404 });
   }
 
   const baseDriveUrl = "https://drive.usercontent.google.com/download?id=" + encodeURIComponent(fileId) + "&export=download&confirm=t";

@@ -11,6 +11,7 @@ def clean(root):
         value,n=re.subn(pattern,repl,src,flags=re.S|re.M)
         if not n: raise ValueError('Review changed admin hook in '+file)
         path.write_text(value,encoding='utf8')
+    replace('views/index.html',r'<!-- QA_ONLY -->.*?<!-- END_QA -->')
     replace('views/index.html',r'^[^\n]*(?:plProfileBackToAdminMenuBtn|plProfileSuperAdminMenuBtn|/modules/super-admin/)[^\n]*\n')
     replace('profile-helpdesk.js',r"if \(action === 'back_to_super_admin'\).*?(?=if \(action === 'partner'\))")
     replace('libs/partner-hub.js',r'if \(window\.PocketLeadsSuperAdmin.*?(?=let el = document.getElementById)')

@@ -86,7 +86,7 @@ export async function run({account,apiToken,mode='setup',send=fetch,pause=sleep,
       const r=await send(base+'/_pl_install',{method:'POST',redirect:'error',headers:{'X-PL-Install':token,'X-PL-Phase':phase},signal:AbortSignal.timeout(115000)});
       const x=await r.json().catch(()=>({}));
       if(x.issue&&/^[A-Z0-9_]{3,64}$/.test(x.issue))throw Error('Check stopped. '+x.issue+'. See START-HERE.md.');
-      if(r.ok&&x.version==='10.28.0'&&x.status==='ok'&&Number.isSafeInteger(x.verified)&&x.verified>0&&typeof x.active==='boolean'){
+      if(r.ok&&x.version==='10.28.3'&&x.status==='ok'&&Number.isSafeInteger(x.verified)&&x.verified>0&&typeof x.active==='boolean'){
         if(phase==='active'&&!x.active)continue;
         return x;
       }
