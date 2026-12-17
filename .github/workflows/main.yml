@@ -81,7 +81,7 @@ jobs:
           zip_path=Path("PocketLeads-beta.zip" if promote_beta else "PocketLeads-source.zip")
           if promote_beta and not Path("ota-version-beta.json").is_file(): raise RuntimeError("Missing Beta manifest")
           assets_ext = Path("app/src/admin/assets/pocketleads")
-          assets_core = Path("app/src/main/assets/android_core")
+          assets_core = Path("app/src/admin/assets/android_core")
 
           if not zip_path.exists():
               raise FileNotFoundError(f"{zip_path} not found in repository root!")
@@ -175,6 +175,10 @@ jobs:
           if customer.exists(): shutil.rmtree(customer)
           shutil.copytree(assets_ext,customer)
           clean(customer)
+          import subprocess
+          if os.getenv("GITHUB_ACTIONS")=="true":
+              subprocess.run(["npm","ci","--prefix","security","--ignore-scripts","--no-audit","--no-fund"],check=True)
+          subprocess.run(["node","--max-old-space-size=4096","security/build.cjs",str(customer)],check=True)
           package(customer,'customer-candidate.zip')
           candidate_sha=hashlib.sha256(Path('customer-candidate.zip').read_bytes()).hexdigest()
           if promote_beta:
@@ -212,7 +216,7 @@ jobs:
               "stripSha256":hashlib.sha256(Path('customer_assets.py').read_bytes()).hexdigest(),
               "customerSha256":candidate_sha,
               "qc": {
-                  "splitPincodes":not (assets_ext/"india-pincodes.json").exists() and Path("app/src/main/assets/india-pincodes.json").is_file(),
+                  "splitPincodes":not (assets_ext/"india-pincodes.json").exists() and Path("app/src/admin/assets/india-pincodes.json").is_file(),
                   "desktopAsarLocked":None,
                   "e2eSmokeGate":None,
                   "builtAt": now_iso
@@ -254,6 +258,8 @@ jobs:
       - name: Commercial Readiness Pre-Flight Check (Keystore + Firebase + Drive)
         id: keystore
         env:
+          PL_PIN_PRIMARY: ${{ secrets.PL_PIN_PRIMARY }}
+          PL_PIN_BACKUP: ${{ secrets.PL_PIN_BACKUP }}
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
@@ -264,6 +270,10 @@ jobs:
           echo "### PocketLeads PRO Commercial Build Readiness" >> $GITHUB_STEP_SUMMARY
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "$KEYSTORE_BASE64" | base64 -d > app/release-keystore.jks
+            python3 security/pins.py
+            keytool -exportcert -keystore app/release-keystore.jks -alias "$KEY_ALIAS" -storepass:env KEYSTORE_PASSWORD -file "$RUNNER_TEMP/release.der"
+            test -s "$RUNNER_TEMP/release.der"
+            echo "PL_SIGNER_SHA256=$(sha256sum "$RUNNER_TEMP/release.der" | cut -d' ' -f1)" >> "$GITHUB_ENV"
             echo "KEYSTORE_FILE=$(pwd)/app/release-keystore.jks" >> $GITHUB_ENV
             echo "- ✅ **Android Permanent Release Keystore:** Configured" >> $GITHUB_STEP_SUMMARY
           else
@@ -323,10 +333,19 @@ jobs:
           from pathlib import Path
           with zipfile.ZipFile("PocketLeads-PRO.apk") as apk:
               names=[p for p in apk.namelist() if p.startswith("assets/pocketleads/")]
-              assert "assets/pocketleads/manifest.json" in names and not any('super-admin' in p for p in names)
+              assert "assets/pocketleads/build.json" in names and "assets/pocketleads/app.bundle.js" in names
+              assert [n for n in names if n.endswith('.js')]==['assets/pocketleads/app.bundle.js']
+              assert "assets/india-pincodes.json" not in apk.namelist() and not any(n.startswith('assets/android_core/') for n in apk.namelist())
+              assert "assets/pocketleads/manifest.json" not in names and not any('super-admin' in p for p in names)
               for p in names:
                   if p.endswith(('.html','.js','.css')):
                       assert b'plsuperadmin' not in apk.read(p).lower(),p
+              import re
+              for p in apk.namelist():
+                  if p.startswith('assets/') or re.fullmatch(r'classes[0-9]*[.]dex',p):
+                      assert not re.search(rb'-----BEGIN [ A-Z]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{30,}|9330165250|samimn7890@gmail|script[.]google[.]com/macros/s/',apk.read(p),re.I),'Confidential content found in release'
+                  if p.startswith('assets/'):
+                      assert not re.search(r'(?i)[.](?:jks|pem|map|key|p12|env|keystore|sql|gs)$',p)
           with zipfile.ZipFile("PocketLeads-Admin-Beta.apk") as apk:
               assert "assets/pocketleads/modules/super-admin/controller.js" in apk.namelist()
           m=Path("ota-version.json" if os.getenv('PROMOTING')=='true' else 'ota-version-beta.json')
@@ -448,17 +467,19 @@ jobs:
           if tmp_ext.exists():
               shutil.rmtree(tmp_ext)
           tmp_ext.mkdir(parents=True)
-          with zipfile.ZipFile("PocketLeads-latest.zip", "r") as zf:
+          with zipfile.ZipFile("PocketLeads-source.zip", "r") as zf:
               zf.extractall(tmp_ext)
           manifests = list(tmp_ext.rglob("manifest.json"))
           ext_root = manifests[0].parent if manifests else tmp_ext
           shutil.copytree(ext_root, ext_dest)
+          from customer_assets import clean
+          clean(ext_dest)
 
           if Path("android-engine.zip").exists():
               tmp_eng = Path("tmp_eng_win")
               with zipfile.ZipFile("android-engine.zip", "r") as zf:
                   zf.extractall(tmp_eng)
-              src_core = tmp_eng / "app" / "src" / "main" / "assets" / "android_core"
+              src_core = tmp_eng / "app" / "src" / "admin" / "assets" / "android_core"
               if src_core.exists():
                   if core_dest.exists():
                       shutil.rmtree(core_dest)
