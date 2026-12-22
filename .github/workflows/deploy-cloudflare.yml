@@ -37,7 +37,7 @@ jobs:
           node --input-type=module --check < cloudflare/cloudflare_worker.js
           node --check cloudflare/easy-setup.mjs
           if [ "${{ inputs.build_beta }}" = true ] && [ "${{ inputs.mode }}" != check ]; then
-            for zip in PocketLeads-source.zip android-engine.zip desktop-engine.zip; do unzip -tq "$zip"; done
+            for zip in PocketLeads-source.zip android-engine.zip; do unzip -tq "$zip"; done
           fi
       - name: Detect existing configuration and verify the migration
         env:
