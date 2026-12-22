@@ -22,7 +22,6 @@ function compile(name,raw){
  let out=es.transformSync(s,{minifySyntax:false,minifyWhitespace:false,minifyIdentifiers:false,drop:['console','debugger'],target:'es2021',legalComments:'none',sourcefile:name}).code;
  new vm.Script(out,{filename:name});cache.set(name,out);return out;
 }
-const duplicates=['chrome-ota-patch.js','libs/pl-ota-bridge-v40.js','chrome-android-polyfill.js'];
 const scripts=/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;
 const main='views/index.html',now=[],later=[];
 let n=0;
@@ -30,7 +29,6 @@ function getName(f,a,b){
  const src=a.match(/\bsrc=["']([^"'?]+)/i)?.[1];
  if(!src)return {name:'inline'+n++,raw:b};
  const name=path.posix.resolve('/',path.dirname(f),src).slice(1);
- if(duplicates.includes(name))return null;
  if(!files.includes(name))throw Error('Missing '+name);
  return {name};
 }

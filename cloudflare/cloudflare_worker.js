@@ -57,58 +57,7 @@ const edgeUsedNonces = new Set(); // txId -> timestampMs
 let edgeLastFlushAt = 0;
 let edgeFlushInFlight = false;
 
-async function enqueueCreditWriteEdge(env, ctx, gasUrl, edgeSecret, key, delta, txId) {
-  const cleanKey = normalizeLicenceKey(key);
-  const amount = Math.max(0, Math.floor(Number(delta) || 0));
-  if (!cleanKey || amount <= 0) return { ok: true, skipped: true };
 
-  const safeTxId = String(txId || (cleanKey + "_" + amount + "_" + Math.floor(Date.now() / 5000))).slice(0, 80);
-  if (edgeSeenTxIds.has(safeTxId)) return { ok: true, duplicate: true, txId: safeTxId };
-  if (env && env.PL_KV) {
-    try {
-      const kvSeen = await kvGetJson(env, "tx_seen_" + safeTxId);
-      if (kvSeen) {
-        edgeSeenTxIds.set(safeTxId, Date.now());
-        return { ok: true, duplicate: true, txId: safeTxId };
-      }
-    } catch (_) {}
-  }
-  edgeSeenTxIds.set(safeTxId, Date.now());
-  if (env && env.PL_KV && ctx && typeof ctx.waitUntil === "function") {
-    ctx.waitUntil(kvPutJson(env, "tx_seen_" + safeTxId, { at: Date.now() }, 21600));
-  }
-  if (edgeSeenTxIds.size > 5000) {
-    const firstK = edgeSeenTxIds.keys().next().value;
-    if (firstK) edgeSeenTxIds.delete(firstK);
-  }
-
-  // Instant atomic edge credit deduction
-  if (edgeLiveCredits.has(cleanKey)) {
-    const cur = edgeLiveCredits.get(cleanKey);
-    if (typeof cur === "number") edgeLiveCredits.set(cleanKey, Math.max(0, cur - amount));
-  }
-  await recordCreditBurn7dKv(env, ctx, cleanKey, amount, cleanKey);
-
-  // Persist live credit balance & pending write queue to PL_KV (non-blocking via ctx.waitUntil)
-  if (env && env.PL_KV && ctx && typeof ctx.waitUntil === "function") {
-    const liveVal = edgeLiveCredits.get(cleanKey);
-    if (typeof liveVal === "number") {
-      ctx.waitUntil(kvPutJson(env, "pl_cred_" + cleanKey, { v: liveVal, at: Date.now() }, 86400));
-    }
-  }
-  edgeWriteQueue.push({ key: cleanKey, delta: amount, txId: safeTxId, at: Date.now() });
-  if (env && env.PL_KV && ctx && typeof ctx.waitUntil === "function") {
-    ctx.waitUntil(persistPendingQueueToKv(env));
-  }
-
-  // Coalesced background flush: flush when >= 10 items OR >= 8 seconds since last flush
-  // v10.25.00 (#7): Trigger immediate background flush whenever queue has >= 1 item & idle (concurrent bursts still coalesce safely!)
-  const shouldFlush = edgeWriteQueue.length >= 1;
-  if (shouldFlush && !edgeFlushInFlight && ctx && typeof ctx.waitUntil === "function") {
-    ctx.waitUntil(flushWriteQueueEdge(env, gasUrl, edgeSecret));
-  }
-  return { ok: true, queued: true, txId: safeTxId, queueDepth: edgeWriteQueue.length };
-}
 
 async function flushWriteQueueEdge(env, gasUrl, edgeSecret) {
   if (edgeFlushInFlight || !edgeWriteQueue.length) return;
@@ -703,27 +652,7 @@ async function createSignedAdminTokenEdge(edgeSecret, phone10, deviceId) {
 }
 
 // v10.26.00 DI-02: Optional Atomic Cloudflare D1 Credit Ledger (auto-active when env.DB is bound)
-async function deductCreditsAtomicD1Edge(env, phone10, amount, reason = "extract", refId = "") {
-  if (!env || !env.DB || !phone10) return { usedD1: false };
-  const amt = Math.max(0, Math.round(Number(amount) || 0));
-  if (amt <= 0) return { usedD1: true, ok: true };
-  try {
-    const res = await env.DB.prepare(
-      "UPDATE users SET credits = credits - ?, updated_at = CURRENT_TIMESTAMP WHERE phone10 = ? AND (unlimited = 1 OR credits >= ?)"
-    ).bind(amt, String(phone10), amt).run();
-    if (!res || !res.meta || Number(res.meta.changes || 0) === 0) {
-      return { usedD1: true, ok: false, reason: "insufficient_credits_d1" };
-    }
-    await env.DB.prepare(
-      "INSERT INTO credit_ledger (phone10, delta, reason, ref_id) VALUES (?, ?, ?, ?)"
-    ).bind(String(phone10), -amt, String(reason || ""), String(refId || "")).run();
-    const row = await env.DB.prepare("SELECT credits, unlimited FROM users WHERE phone10 = ?").bind(String(phone10)).first();
-    return { usedD1: true, ok: true, remaining: row ? (row.unlimited ? "unlimited" : Number(row.credits || 0)) : null };
-  } catch (e) {
-    console.warn("[D1] Atomic credit fallback to KV/GAS:", e && e.message);
-    return { usedD1: false };
-  }
-}
+
 
 // v10.26.00 VE-01: Edge Binding & Production Health Diagnostics
 
@@ -932,7 +861,7 @@ function buildEdgeHealthStatus(env) {
   if (!bindings.SUPER_ADMIN_PHONE_ENV) warnings.push("SUPER_ADMIN_PHONE secret not set (owner login disabled).");
   return {
     status: warnings.length === 0 ? "healthy" : "degraded",
-    version: "10.28.7",
+    version: "10.28.9",
     bindings,
     warnings,
     timestamp: new Date().toISOString()
@@ -1057,7 +986,7 @@ async function buildFullSystemHealthReport(env, gasUrl, edgeSecret, ownerOps=fal
     { id: "gas_link", group: "Core Security & Backend", label: "Apps Script Live Link", ok: !!gasCheck.ok, required: true, detail: gasCheck.ok ? (gasCheck.latencyMs + " ms Match") : "Mismatch / Error" },
 
 
-    ...['releaseKeystoreSigned','splitPincodes','desktopAsarLocked','e2eSmokeGate'].map(id=>({id,label:id,group:'Beta build',required:false,ok:githubBeta?.qc?.[id]===true,detail:typeof githubBeta?.qc?.[id]!=='boolean'?'NOT TESTED':githubBeta.qc[id]?'Verified':'Failed'})),
+    ...['releaseKeystoreSigned','splitPincodes','e2eSmokeGate'].map(id=>({id,label:id,group:'Beta build',required:false,ok:githubBeta?.qc?.[id]===true,detail:typeof githubBeta?.qc?.[id]!=='boolean'?'NOT TESTED':githubBeta.qc[id]?'Verified':'Failed'})),
     { id: "gh_live_ota", group: "Build & Release QC", label: "GitHub Live OTA", ok: !!githubLive.ok, required: true, detail: githubLive.ok ? ("v" + githubLive.version + (githubLive.sizeKb ? (" (" + githubLive.sizeKb + " KB)") : "")) : String(githubLive.detail || "Fetch Error") },
 
 
@@ -1944,7 +1873,7 @@ async function edgeFetchSinglePlaceId(rawPlaceId, env, ctx, options = {}) {
   return Object.assign({ ok: false, blocked: false, reason: "place_fetch_failed", latencyMs: Date.now() - t0 }, lastAttempt || {});
 }
 
-function renderPlaceIdTestHtml(placeId, res, cfColo, suppliedSec, nocache) {
+function renderPlaceIdTestHtml(placeId, res, cfColo, nocache) {
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m]));
   const d = (res && res.data) || {};
   const bannerBg = res.ok ? "#064e3b" : (res.blocked ? "#7f1d1d" : "#7c2d12");
@@ -1963,9 +1892,21 @@ function renderPlaceIdTestHtml(placeId, res, cfColo, suppliedSec, nocache) {
 </head>
 <body style="margin:0;background:#090d16;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:16px;">
   <div style="max-width:680px;margin:0 auto;">
-    <form method="GET" action="/test-placeid" style="background:#111827;border:1px solid rgba(255,255,255,0.12);border-radius:14px;padding:14px;margin-bottom:14px;">
+    <form id="placeTest" method="GET" action="/test-placeid" style="background:#111827;border:1px solid rgba(255,255,255,0.12);border-radius:14px;padding:14px;margin-bottom:14px;">
+      <input type="password" autocomplete="off" id="testCredential" required placeholder="Test credential">
+      <script>
+      document.getElementById('placeTest').onsubmit=async function(e){
+        e.preventDefault();
+        const field=document.getElementById('testCredential');
+        const credential=field.value; field.value='';
+        const result=await fetch('/test-placeid?'+new URLSearchParams(new FormData(this)),{headers:{'X-Edge-Secret':credential}});
+        if(!result.ok){alert('Check test access and try again.');return;}
+        const page=await result.text();
+        document.open();document.write(page);document.close();
+      };
+      </script>
       <div style="font-size:13px;font-weight:800;color:#38bdf8;margin-bottom:8px;">⚡ PlaceID Turbo Edge Live Tester (Scrappa Alternate)</div>
-      <input type="hidden" name="secret" value="${esc(suppliedSec)}">
+
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
         <input name="id" value="${esc(placeId)}" placeholder="Paste Place ID or Google Maps URL..." style="flex:1;min-width:220px;background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:10px;padding:10px 12px;font-size:13px;">
         <button type="submit" style="background:#10b981;color:#052e16;border:none;border-radius:10px;padding:10px 16px;font-weight:800;cursor:pointer;">🚀 Test Live</button>
@@ -2016,7 +1957,7 @@ function renderPlaceIdTestHtml(placeId, res, cfColo, suppliedSec, nocache) {
 </html>`;
 }
 
-async function promoteBetaToLiveEdge(env, triggeredBy = "super_admin") {
+async function promoteBetaToLiveEdge(env, triggeredBy = "super_admin", approvedBuild = "") {
   const ghToken = String((env && env.GITHUB_OTA_TOKEN) || "").trim();
   if (!ghToken || ghToken.length < 10) {
     return {
@@ -2055,6 +1996,7 @@ async function promoteBetaToLiveEdge(env, triggeredBy = "super_admin") {
       return { ok: false, statusCode: 400, reason: "beta_manifest_missing", message: "Beta manifest nahi mila (HTTP " + br.status + "). Pehle GitHub par naya update upload karke Beta build complete hone dein." };
     }
     betaMeta = await br.json();
+    if(!approvedBuild||approvedBuild!==betaMeta?.buildId)return {ok:false,statusCode:409,message:'Beta changed. Refresh and test this exact build before approving.'};
     if (!betaMeta || !betaMeta.version || !betaMeta.sha256) {
       return { ok: false, statusCode: 400, reason: "beta_manifest_invalid", message: "Beta manifest incomplete hai (version ya SHA-256 missing). Promotion roka gaya." };
     }
@@ -2062,6 +2004,7 @@ async function promoteBetaToLiveEdge(env, triggeredBy = "super_admin") {
     return { ok: false, statusCode: 502, reason: "beta_fetch_failed", message: "Beta status check failed: " + String((e && e.message) || e) };
   }
 
+  const promotionId=crypto.randomUUID();
   // 3. Dispatch GitHub Actions workflow_dispatch (promote_beta_to_live = true -> LIVE!)
   try {
     const apiUrl = "https://api.github.com/repos/" + ghRepo + "/actions/workflows/main.yml/dispatches";
@@ -2077,16 +2020,17 @@ async function promoteBetaToLiveEdge(env, triggeredBy = "super_admin") {
       body: JSON.stringify({
         ref: ghBranch,
         inputs: {
+          promotion_id: promotionId, approved_beta: betaMeta.buildId,
           ota_channel: "live",
           promote_beta_to_live: "true",
-          strict_signing: "false"
+          strict_signing: "true"
         }
       })
     });
     if (ghRes.status === 204 || ghRes.ok) {
       const nowMs = Date.now();
       const rec = {
-        promotedVersion: String(betaMeta.version),
+        promotionId, promotedVersion: String(betaMeta.version),
         betaBuildId: String(betaMeta.buildId || ""),
         betaSha256Short: String(betaMeta.sha256 || "").slice(0, 14),
         triggeredBy,
@@ -2103,7 +2047,7 @@ async function promoteBetaToLiveEdge(env, triggeredBy = "super_admin") {
         ok: true,
         statusCode: 200,
         status: "ok",
-        message: "1-Click Live Promotion started for v" + betaMeta.version + "! 2-3 minute me sab customers ko Live update mil jayega."
+        message: "1-Click Live Promotion started for v" + betaMeta.version + "! Waiting for GitHub to confirm publication."
       }, rec);
     }
     const errTxt = await ghRes.text().catch(() => "");
@@ -2125,14 +2069,16 @@ async function promoteBetaToLiveEdge(env, triggeredBy = "super_admin") {
 
 
 // v10.26.08: Live GitHub Actions Workflow Status Checker for 1-Click Beta -> Live Progress
-async function checkPromoteStatusEdge(env) {
+async function checkPromoteStatusEdge(env, id) {
   const ghToken = String((env && env.GITHUB_OTA_TOKEN) || "").trim();
   const ghRepo = String((env && env.GITHUB_OTA_REPO) || "sh491333-arch/pocketleads-ota").trim();
   if (!ghToken || ghToken.length < 10) {
     return { ok: false, status: "error", message: "GITHUB_OTA_TOKEN missing" };
   }
   try {
-    const url = "https://api.github.com/repos/" + ghRepo + "/actions/workflows/main.yml/runs?per_page=1";
+    id=id || (env.PL_KV && (await kvGetJson(env,'ota_last_promote_v1'))?.promotionId);
+    if(!/^[a-f0-9-]{36}$/.test(id||''))return {ok:true,status:'ok',runStatus:'unknown'};
+    const url = "https://api.github.com/repos/" + ghRepo + "/actions/workflows/main.yml/runs?event=workflow_dispatch&per_page=30";
     const r = await fetch(url, {
       headers: {
         "Authorization": "Bearer " + ghToken,
@@ -2143,11 +2089,21 @@ async function checkPromoteStatusEdge(env) {
     });
     if (!r.ok) return { ok: false, status: "error", message: "GitHub HTTP " + r.status };
     const j = await r.json();
-    const run = (j && Array.isArray(j.workflow_runs) && j.workflow_runs[0]) ? j.workflow_runs[0] : null;
+    const run = (j && Array.isArray(j.workflow_runs) && j.workflow_runs.find(row=>row.display_title==='Live '+id))||null;
     if (!run) return { ok: true, status: "ok", runStatus: "unknown", conclusion: null };
+    if (run.status === "completed" && run.conclusion === "success") {
+      edgeOtaMetaCacheByChannel.live = { data: null, expiresAt: 0 };
+      try { if (env && env.PL_KV) await env.PL_KV.delete("ota_meta_live_v1"); } catch (_) {}
+    }
     return {
       ok: true,
       status: "ok",
+      ...(await (async()=>{
+        if(run.status!=='completed'||run.conclusion==='success')return {};
+        const jobs=await fetch('https://api.github.com/repos/'+ghRepo+'/actions/runs/'+run.id+'/jobs',{headers:{Authorization:'Bearer '+ghToken,'User-Agent':'PocketLeads-Edge'}}).then(r=>r.ok?r.json():null).catch(()=>null);
+        const android=jobs?.jobs?.find(job=>job.name==='build-apk');
+        return {published:android?.steps?.some(step=>step.name.startsWith('Publish OTA Update')&&step.conclusion==='success')===true,failedStep:[android].find(job=>job?.conclusion==='failure')?.steps?.find(step=>step.conclusion==='failure')?.name||''};
+      })()),
       runId: run.id,
       runNumber: run.run_number,
       runStatus: String(run.status || ""),
@@ -2161,7 +2117,7 @@ async function checkPromoteStatusEdge(env) {
   }
 }
 
-function renderHealthDashboardHtml(r, suppliedSec = "") {
+function renderHealthDashboardHtml(r) {
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m]));
   const badge = (ok, yesTxt = "OK", noTxt = "OFF") => ok
     ? `<span style="background:#065f46;color:#6ee7b7;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:700;">✅ ${esc(yesTxt)}</span>`
@@ -2222,6 +2178,7 @@ function renderHealthDashboardHtml(r, suppliedSec = "") {
         <button id="emPromoteBtn" onclick="promoteBetaEmergency()" ${(!r.bindings.GITHUB_OTA_TOKEN || !r.githubBeta.ok) ? 'disabled style="background:#334155;color:#94a3b8;border:none;border-radius:10px;padding:11px 16px;font-weight:700;cursor:not-allowed;"' : 'style="background:#10b981;color:#052e16;border:none;border-radius:10px;padding:11px 16px;font-weight:800;cursor:pointer;"'}>🚀 Push Beta (v${esc(r.githubBeta.version || '?')}) → Live (1-Click)</button>
         <a href="https://github.com/sh491333-arch/pocketleads-ota/actions" target="_blank" rel="noopener" style="color:#38bdf8;font-size:12px;font-weight:600;text-decoration:none;">Open GitHub Actions ↗</a>
       </div>
+      <input id="releaseCredential" type="password" autocomplete="off" placeholder="Release secret for this action only">
       <div id="emPromoteMsg" style="font-size:12px;color:#cbd5e1;margin-top:10px;"></div>
     </div>
   </div>
@@ -2230,6 +2187,9 @@ function renderHealthDashboardHtml(r, suppliedSec = "") {
       const btn = document.getElementById('emPromoteBtn');
       const msg = document.getElementById('emPromoteMsg');
       if (!confirm('Confirm: Tested Beta v${esc(r.githubBeta.version || "?")} ko sab LIVE customers ke liye publish karein?')) return;
+      const input=document.getElementById('releaseCredential');
+      const credential=input.value.trim();input.value='';
+      if(!credential){msg.textContent='Enter the release secret first.';return;}
       btn.disabled = true;
       btn.textContent = '⏳ Starting Live Promotion...';
       msg.style.color = '#fbbf24';
@@ -2237,7 +2197,7 @@ function renderHealthDashboardHtml(r, suppliedSec = "") {
       try {
         const res = await fetch('/health-ui/promote-beta', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Edge-Secret': ${JSON.stringify(String(suppliedSec || ""))} }
+          headers: { 'Content-Type': 'application/json', 'X-Approved-Build': ${JSON.stringify(String(r.githubBeta.buildId||'').replace(/[^a-z0-9.-]/gi,''))}, 'X-Edge-Secret': credential }
         });
         const j = await res.json();
         if (j && (j.ok || j.status === 'ok')) {
@@ -2314,11 +2274,12 @@ const COADMIN_ACTION_PERM_MAP = {
   superadmintogglebroadcast: "broadcast",
   superadminerrorlogs: "errors",
   superadminsystemhealth: "reports", superadminprobes:"reports",
-  superadmincheckpromotestatus: "reports",
+  superadmincheckpromotestatus: "promote_ota",
   superadmingetauditlog: "reports",
   superadmingetalerts: "reports",
   superadminpromotebetatolive: "promote_ota",
   superadminsetotamode: "promote_ota",
+  superadminotareport: "promote_ota",
   superadminmanageedgeconfig: "promote_ota"
 };
 
@@ -2531,41 +2492,7 @@ async function recordAdminAuditEdge(env, actorPhone, actorRole, actionName, deta
   } catch (_) {}
 }
 
-async function pushAdminSmartAlertEdge(env, alertType, title, body, meta) {
-  if (!env || !env.PL_KV) return;
-  try {
-    const cfg = await getEdgeAppConfigV1(env);
-    let alerts = await kvGetJson(env, "sa_alerts_v1");
-    if (!Array.isArray(alerts)) alerts = [];
-    alerts.unshift({
-      id: "al_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6),
-      type: String(alertType || "info"),
-      title: String(title || "Admin Alert").slice(0, 80),
-      body: String(body || "").slice(0, 220),
-      meta: meta || {},
-      at: new Date().toISOString()
-    });
-    if (alerts.length > 50) alerts = alerts.slice(0, 50);
-    await kvPutJson(env, "sa_alerts_v1", alerts, 30 * 86400);
 
-    const aSet = (cfg && cfg.alertSettings) || {};
-    const shouldPush =
-      (alertType === "critical_error" && aSet.onCriticalError !== false) ||
-      (alertType === "new_order" && aSet.onNewOrder !== false) ||
-      (alertType === "new_ticket" && aSet.onNewTicket !== false) ||
-      (alertType === "quota_80" && aSet.onQuota80 !== false);
-    if (shouldPush && typeof dispatchFcmPushEdge === "function") {
-      const saPhone = getSuperAdminPhoneEdge(env);
-      await dispatchFcmPushEdge(env, {
-        title: "🔔 " + String(title || "Admin Alert"),
-        body: String(body || ""),
-        targetAudience: "single",
-        targetPhone: saPhone,
-        pushId: "sa_alert_" + Date.now()
-      });
-    }
-  } catch (_) {}
-}
 
 function sanitizeCoAdminPermsEdge(rawPerms) {
   let arr = [];
@@ -2611,9 +2538,7 @@ async function getCoAdminRecordEdge(env, phone10) {
   return list.find(x => normalizeIndianPhone10Edge(x.phone10) === clean) || null;
 }
 
-async function isApprovedCoAdminEdge(env, phone10) {
-  return !!(await getCoAdminRecordEdge(env, phone10));
-}
+
 
 async function verifySignedAdminTokenEdge(edgeSecret, token, expectedSuperAdminPhone, env = null) {
   if (!edgeSecret || String(edgeSecret).trim().length < 8) return { ok: false, reason: "edge_secret_missing" };
@@ -2764,8 +2689,8 @@ const CORS_HEADERS = {
 function jsonResponse(obj, status = 200) {
   const payload = Object.assign({}, obj || {}, {
     backend: "PocketLeadsBackend",
-    version: obj?.version || "10.28.7",
-    workerVersion:"10.28.7",
+    version: obj?.version || "10.28.9",
+    workerVersion:"10.28.9",
     edgeAccelerated: true
   });
   return new Response(JSON.stringify(payload), {
@@ -3444,37 +3369,9 @@ function mapCloudServiceSlugEdge(rawSlug) {
   return "whatsapp-checker";
 }
 
-function computeEdgeSessionSig(s, rows) {
-  if (!s || typeof s !== "object") return "";
-  const kw = Array.isArray(s.keywords) ? s.keywords.map(k => String(k || "").trim().toLowerCase()).filter(Boolean).sort().join("|") : "";
-  const loc = Array.isArray(s.locations) ? s.locations.map(l => String(l || "").trim().toLowerCase()).filter(Boolean).sort().join("|") : "";
-  const rList = (Array.isArray(rows) && rows.length) ? rows : (Array.isArray(s.rows) ? s.rows : []);
-  const firstRow = rList[0] || {};
-  const lastRow = rList[rList.length - 1] || {};
-  const firstId = String(firstRow.place_id || firstRow.cid || firstRow.phone_number || firstRow.phone || firstRow.company_name || "").trim().toLowerCase();
-  const lastId = String(lastRow.place_id || lastRow.cid || lastRow.phone_number || lastRow.phone || lastRow.company_name || "").trim().toLowerCase();
-  const cnt = Math.max(parseInt(s.leadCount, 10) || 0, parseInt(s.rowCount, 10) || 0, rList.length);
-  if (!firstId && !kw && cnt <= 0) return "";
-  return [kw, loc, cnt, firstId, lastId].join("::");
-}
 
-function mergeSessionRowsEdge(rowsA, rowsB) {
-  const primary = (rowsA && rowsA.length >= (rowsB ? rowsB.length : 0)) ? rowsA : (rowsB || []);
-  const secondary = (primary === rowsA) ? (rowsB || []) : (rowsA || []);
-  if (!secondary.length) return primary;
-  const waByPhone = new Map();
-  for (const sr of secondary) {
-    if (!sr || !sr.whatsapp_status) continue;
-    const pk = String(sr.place_id || sr.cid || sr.phone_number || sr.phone || sr.company_name || "").trim().toLowerCase();
-    if (pk) waByPhone.set(pk, sr.whatsapp_status);
-  }
-  for (const pr of primary) {
-    if (!pr || (pr.whatsapp_status && !/checking|pending|queued/i.test(String(pr.whatsapp_status)))) continue;
-    const pk2 = String(pr.place_id || pr.cid || pr.phone_number || pr.phone || pr.company_name || "").trim().toLowerCase();
-    if (pk2 && waByPhone.has(pk2)) pr.whatsapp_status = waByPhone.get(pk2);
-  }
-  return primary;
-}
+
+
 
 async function fetchNumberCheckerMultipartEdge(url, apiKey, formFields, filePart, extraHeaders = {}) {
   const boundary = "----PocketLeadsCFBoundary" + Date.now() + Math.floor(Math.random() * 100000);
@@ -3656,6 +3553,13 @@ function ingestMirrorPhonesEdge(mirrorObj) {
   }
   if (mirrorObj.centralPools && typeof mirrorObj.centralPools === "object") {
     edgeCentralPools = mirrorObj.centralPools;
+    const activePoolIds = new Set();
+    for (const poolList of Object.values(edgeCentralPools)) {
+      if (Array.isArray(poolList)) for (const k of poolList) { if (k && k.id) activePoolIds.add(k.id); }
+    }
+    for (const oldId of Array.from(edgeCentralKeyUsage.keys())) {
+      if (!activePoolIds.has(oldId)) edgeCentralKeyUsage.delete(oldId);
+    }
     for (const poolList of Object.values(edgeCentralPools)) {
       if (!Array.isArray(poolList)) continue;
       for (const k of poolList) {
@@ -4181,7 +4085,7 @@ async function scaleCredit(env,k,device,p){
 async function scaleSync(env,gasUrl,edgeSecret){
   const now=Date.now(),db=env.DB;
   const due=(await stmt(db,'SELECT k,spent,balance,unlimited,profile FROM pl_accounts WHERE dirty=1 AND next_sync<=? ORDER BY next_sync LIMIT 35',now).all()).results.map(({profile,...x})=>{const p=JSON.parse(profile);return {...x,rev:p.rev||0,net:p.net||0};});
-  if(!due.length)return;
+  if(!due.length)return 0;
   await db.batch(due.map(x=>stmt(db,'UPDATE pl_accounts SET next_sync=? WHERE k=?',now+120000,x.k)));
   const res=await callAppsScriptBackend(gasUrl,{action:'plLedgerSync',mirror:2,edgeSecret,due},25000);
   if(res?.status!=='ok'||!Array.isArray(res.done))throw Error('Sheet sync pending');
@@ -4197,6 +4101,7 @@ async function scaleSync(env,gasUrl,edgeSecret){
     await db.batch(updates);
     try{await stmt(db,"INSERT OR REPLACE INTO pl_config(k,v) VALUES('health_sync',?)",String(Date.now())).run();}catch{}
   }
+  return updates.length;
 }
 async function scaleAdmin(env,p,action,master,gasUrl,edgeSecret){
   if(!master)return jsonResponse({status:'denied'},403);
@@ -4207,15 +4112,21 @@ async function scaleAdmin(env,p,action,master,gasUrl,edgeSecret){
     if(!Number.isSafeInteger(budget)||budget<1000||budget>(p.plan==='paid'?10000000:70000))return jsonResponse({status:'invalid',message:'Check request budget'},400);
     await stmt(env.DB,"INSERT OR REPLACE INTO pl_config(k,v) VALUES('policy',?)",JSON.stringify({plan:p.plan,budget,nativeOnly:p.nativeOnly===true})).run();
   }
-  if(action==='superadminscalesync')await scaleSync(env,gasUrl,edgeSecret);
+  if(action==='superadminscalesync'){
+    const deadline=Date.now()+6000;
+    for(let round=0;round<3 && Date.now()<deadline;round++){
+      if(await scaleSync(env,gasUrl,edgeSecret)!==35)break;
+    }
+  }
   modeCache=null;
   const policy=await scalePolicy(env);
-  const [accounts,events,partners]=await env.DB.batch([
+  const [accounts,events,partners,last]=await env.DB.batch([
     env.DB.prepare('SELECT COUNT(*) users, SUM(dirty) pending,SUM(spent-applied) outstanding FROM pl_accounts'),
     stmt(env.DB,'SELECT COUNT(DISTINCT CASE WHEN created>? THEN k END) active,SUM(CASE WHEN settled IS NULL AND until_ms>? THEN 1 ELSE 0 END) holds,SUM(CASE WHEN settled IS NULL AND until_ms<=? THEN 1 ELSE 0 END) expired,SUM(saved) leads FROM pl_events WHERE created>=?',Date.now()-120000,Date.now(),Date.now(),Date.parse(nightly())),
-    env.DB.prepare('SELECT COUNT(*) partners FROM pl_partners WHERE slots>0')
+    env.DB.prepare('SELECT COUNT(*) partners FROM pl_partners WHERE slots>0'),
+    env.DB.prepare("SELECT v FROM pl_config WHERE k='health_sync'")
   ]);
-  return jsonResponse({status:'ok',active:true,policy,stats:{...accounts.results[0],...events.results[0],...partners.results[0]}});
+  return jsonResponse({status:'ok',active:true,policy,stats:{...accounts.results[0],...events.results[0],...partners.results[0],lastSync:Number(last.results[0]?.v)||null,dbBytes:accounts.meta?.size_after||null}});
 }
 async function scaleLockWrite(env,k,rec){
   const {__rev,...doc}=rec;
@@ -4400,7 +4311,7 @@ async function commercialAdmin(env,action,p,gasUrl,edgeSecret){
       const sample=scaleOn(env)?await scalePolicy(env):null;
       return jsonResponse({status:'ok',bound:!!db,active:state.active,paused:state.paused,cron:ready,
         lastCron:tick,verifiedAt:state.verifiedAt||0,accounts:state.accounts??null,locked:state.until>now,
-        measured:sample?{reads:sample.totals.observed_reads||0,writes:sample.totals.observed_writes||0,calls:sample.totals.observed_calls||0,plan:sample.plan}:null,estimate:sample?.estimated??null,budget:sample?.budget??null,version:'10.28.3'});
+        measured:sample?{reads:sample.totals.observed_reads||0,writes:sample.totals.observed_writes||0,calls:sample.totals.observed_calls||0,plan:sample.plan}:null,estimate:sample?.estimated??null,budget:sample?.budget??null,schemaVersion:'10.28.3',version:'10.28.9'});
     }
     if(!db)return fail('CONNECT_DB');
     if(!env.PL_KV||!edgeSecret||edgeSecret.length<8)return fail('CHECK_EXISTING_BINDINGS');
@@ -4512,6 +4423,9 @@ async function asset283(env,path,seconds){
 }
 function liveMeta283(meta){
  if(meta?.channel==='beta')delete meta.apkDownloadUrl;
+ if(meta?.channel==='live' && Number.isSafeInteger(meta.versionCode) && Number.isSafeInteger(meta.minNativeCode) && meta.minNativeCode>0 && meta.minNativeCode<meta.versionCode && meta.approvedBeta && meta.sha256===meta.customerSha256 && /^[0-9a-f]{64}$/.test(meta.sha256||'')){
+   meta.apkVersionCode=meta.versionCode;meta.versionCode=meta.minNativeCode;
+ }
  if(meta?.channel==='live'){meta.url=meta.zipUrl=meta.proxyZipUrl;delete meta.zipFile;}
  return meta;
 }
@@ -4546,7 +4460,7 @@ const main281={
         if (rlH && rlH.blocked) {
           return jsonResponse({ status: "rate_limited", message: "Too many attempts. Wait " + rlH.retryAfterSec + "s." }, 429);
         }
-        const suppliedSec = String(request.headers.get("X-Edge-Secret") || reqUrl.searchParams.get("secret") || "").trim();
+        const suppliedSec = String(request.headers.get("X-Edge-Secret") || "").trim();
         if (!edgeSecret || !timingSafeEqualEdge(suppliedSec, edgeSecret)) {
           await recordAdminAuthFailureEdge(request, env);
           return jsonResponse({ status: "unauthorized", message: "Valid secret required for /health" }, 401);
@@ -4557,7 +4471,7 @@ const main281={
         if (wantJson && !reqUrl.pathname.toLowerCase().endsWith("/health-ui")) {
           return jsonResponse(report, 200);
         }
-        return new Response(renderHealthDashboardHtml(report, suppliedSec), {
+        return new Response(renderHealthDashboardHtml(report), {
           status: 200,
           headers: {
             "Content-Type": "text/html; charset=utf-8",
@@ -4570,14 +4484,14 @@ const main281={
         if (rlEm && rlEm.blocked) {
           return jsonResponse({ ok: false, status: "rate_limited", message: "Too many requests. Wait " + rlEm.retryAfterSec + "s." }, 429);
         }
-        const suppliedSec = String(request.headers.get("X-Edge-Secret") || reqUrl.searchParams.get("secret") || "").trim();
+        const suppliedSec = String(request.headers.get("X-Edge-Secret") || "").trim();
         if (!edgeSecret || !timingSafeEqualEdge(suppliedSec, edgeSecret)) {
           await recordAdminAuthFailureEdge(request, env);
           return jsonResponse({ ok: false, status: "unauthorized", message: "Valid CF_EDGE_SECRET required." }, 401);
         }
-        const promRes = await promoteBetaToLiveEdge(env, "emergency_browser_health_ui");
+        const promRes = await promoteBetaToLiveEdge(env, "emergency_browser_health_ui", request.headers.get("X-Approved-Build"));
         if (promRes && promRes.ok) {
-          await recordAdminAuditEdge(env, "health_ui_secret", "Emergency Health UI", "Push Beta to Live", "Promoted v" + (promRes.version || "latest"));
+          await recordAdminAuditEdge(env, "health_ui_secret", "Emergency Health UI", "Push Beta to Live", "Requested v" + (promRes.promotedVersion || "latest"));
         }
         return jsonResponse(promRes, promRes.statusCode || (promRes.ok ? 200 : 400));
       }
@@ -4586,7 +4500,7 @@ const main281={
         if (rlT && rlT.blocked) {
           return jsonResponse({ status: "rate_limited", message: "Too many attempts. Wait " + rlT.retryAfterSec + "s." }, 429);
         }
-        const suppliedSec = String(request.headers.get("X-Edge-Secret") || reqUrl.searchParams.get("secret") || "").trim();
+        const suppliedSec = String(request.headers.get("X-Edge-Secret") || "").trim();
         if (!edgeSecret || !timingSafeEqualEdge(suppliedSec, edgeSecret)) {
           await recordAdminAuthFailureEdge(request, env);
           return jsonResponse({ status: "unauthorized", message: "Valid secret required for /test-placeid" }, 401);
@@ -4600,7 +4514,7 @@ const main281={
         if (wantJson) {
           return jsonResponse(Object.assign({ cfColo }, result), 200);
         }
-        return new Response(renderPlaceIdTestHtml(rawId, result, cfColo, suppliedSec, nocache), {
+        return new Response(renderPlaceIdTestHtml(rawId, result, cfColo, nocache), {
           status: 200,
           headers: {
             "Content-Type": "text/html; charset=utf-8",
@@ -4611,7 +4525,7 @@ const main281={
       if (request.method === "POST" && reqUrl.pathname.toLowerCase().endsWith("/razorpay-webhook")) {
         return handleRazorpayWebhookEdge(request, env, ctx, gasUrl, edgeSecret);
       }
-      if (request.method === "GET" && (reqUrl.pathname.toLowerCase().endsWith("/download/apk") || reqUrl.pathname.toLowerCase().endsWith("/download/exe"))) {
+      if (request.method === "GET" && reqUrl.pathname.toLowerCase().endsWith("/download/apk")) {
         return handleDirectAppDownloadEdge(request, env, reqUrl);
       }
       const params = await parseIncomingRequest(request);
@@ -4700,7 +4614,11 @@ const main281={
         const a=await scaleGuard(env,normKey,deviceId,sessToken,action==='scalesettle');
         if(!a)return jsonResponse({status:'denied',reason:'session_check_required',message:'Check account sync and sign in again.'},403);
         if(action==='scalereserve' && JSON.parse(a.profile).scraping===false)return jsonResponse({status:'denied'},403);
-        return jsonResponse(await scaleCredit(env,normKey,deviceId,{...params,action:action==='scalereserve'?'reserve':'settle'}));
+        const scRes = await scaleCredit(env,normKey,deviceId,{...params,action:action==='scalereserve'?'reserve':'settle'});
+        if (action === 'scalesettle' && scRes && scRes.status === 'ok' && !scRes.duplicateEvent && Number(scRes.creditDeducted) > 0) {
+          await recordCreditBurn7dKv(env, ctx, normKey, Number(scRes.creditDeducted), normKey);
+        }
+        return jsonResponse(scRes);
       }
       let currentWallet=null;
       if(isScale && ['providerproxy','getapiconfig','beginextraction','finishproviderattempt','reportleadmetrics'].includes(action)){
@@ -4713,7 +4631,11 @@ const main281={
           const qty=Number(params.creditToDeduct??params.rawUniqueAdded??params.uniqueAdded);
           if(!params.eventId||!Number.isSafeInteger(Number(params.rawUniqueAdded??params.uniqueAdded))||qty>Number(params.rawUniqueAdded??params.uniqueAdded))return jsonResponse({status:'invalid'},400);
           await scaleCredit(env,normKey,deviceId,{action:'reserve',eventId:id,qty});
-          return jsonResponse(await scaleCredit(env,normKey,deviceId,{action:'settle',eventId:id,saved:qty}));
+          const legRes = await scaleCredit(env,normKey,deviceId,{action:'settle',eventId:id,saved:qty});
+          if (legRes && legRes.status === 'ok' && !legRes.duplicateEvent && Number(legRes.creditDeducted) > 0) {
+            await recordCreditBurn7dKv(env, ctx, normKey, Number(legRes.creditDeducted), normKey);
+          }
+          return jsonResponse(legRes);
         }
       }
       if (action === "ping" || action === "status" || action === "health" || reqPath.endsWith("/health") || reqPath.endsWith("/status") || reqPath.endsWith("/ping")) {
@@ -4888,6 +4810,21 @@ const main281={
       }
 
       // Real-Time Push Mirror from Google Sheets onEdit Trigger (Admin -> Cloudflare in <1s)
+      if(action==='cfedgewalletdelta'){
+        if(request.method!=='POST'||!edgeSecret||!timingSafeEqualEdge(String(params.edgeSecret||''),edgeSecret))return jsonResponse({status:'denied'},403);
+        if(!isScale||env.commercial.state.paused||env.commercial.state.until>Date.now())return jsonResponse({status:'retry'},409);
+        const keys=Object.keys(params.users||{});
+        if(keys.length!==1)return jsonResponse({status:'invalid'},400);
+        const k=normalizeLicenceKey(keys[0]),u=params.users[keys[0]],before=await wallet(env,k);
+        if(!before||before.phone!==normalizeIndianPhone10Edge(u.phone||k))return jsonResponse({status:'retry'},409);
+        await importWallets(env,params.users,Number(params.syncedAt)||Date.now());
+        const after=await wallet(env,k),profile=JSON.parse(after.profile);
+        if(Number(profile.rev)!==u.plRev||Number(profile.net)!==u.plNet)return jsonResponse({status:'retry'},409);
+        edgeLiveCredits.set(k,after.unlimited?UNLIMITED_USAGE_LIMIT:after.balance);
+        edgeSessions.clear();edgeBootstrapCache.clear();edgePartnerDashCache.clear();invalidateDashCaches(env,ctx);
+        if(ctx?.waitUntil)ctx.waitUntil(dispatchSilentSyncPushEdge(env,[after.phone],'sheet_edit'));
+        return jsonResponse({status:'ok',scaleActive:true,mirrorUpdated:true,walletConfirmed:true});
+      }
       if (action === "cfedgepushfullmirror") {
         if (!edgeSecret || edgeSecret.length < 8) {
           return jsonResponse({ status: "error", reason: "edge_secret_not_configured", message: "CF_EDGE_SECRET is not configured in Cloudflare Worker Secrets." }, 503);
@@ -4904,6 +4841,20 @@ const main281={
         if(isScale){
           await stmt(env.DB,"INSERT OR REPLACE INTO pl_config VALUES('api_epoch',?)",crypto.randomUUID()).run();
           await importWallets(env,params.users,Number(params.syncedAt)||Date.now());
+          if(params.confirmWalletKey){
+            const k=String(params.confirmWalletKey),u=params.users?.[k];
+            const rec=u && await wallet(env,normalizeLicenceKey(k));
+            const prof=rec && JSON.parse(rec.profile);
+            if(!prof || Number(prof.rev)!==u.plRev || Number(prof.net)!==u.plNet)
+              return jsonResponse({status:'retry',mirrorUpdated:false,walletConfirmed:false},409);
+          }
+          if(params.users && Object.keys(params.users).length===1){
+            const [k,u]=Object.entries(params.users)[0];
+            if(u.plRev>0){
+              const rec=await wallet(env,normalizeLicenceKey(k));
+              if(!rec||Number(JSON.parse(rec.profile).rev)<u.plRev)return jsonResponse({status:'retry',mirrorUpdated:false},409);
+            }
+          }
           await migratePushDevices(env);
         }
         const changedPhones = [];
@@ -4944,7 +4895,7 @@ const main281={
         if (changedPhones.length && ctx && typeof ctx.waitUntil === "function") {
           ctx.waitUntil(dispatchSilentSyncPushEdge(env, changedPhones, "sheet_edit"));
         }
-        return jsonResponse({ status: "ok", mirrorUpdated: true, scaleActive:isScale, phoneCount: edgePhoneDirectory.size, silentPushTargets: changedPhones.length, syncedAt: Date.now() });
+        return jsonResponse({ status: "ok", mirrorUpdated: true, walletConfirmed:!!(isScale && params.confirmWalletKey), scaleActive:isScale, phoneCount: edgePhoneDirectory.size, silentPushTargets: changedPhones.length, syncedAt: Date.now() });
       }
 
       // 1. Broadcast + Scoped Private Notifications (SC-01: private ticket replies NEVER cached globally!)
@@ -6275,6 +6226,7 @@ const main281={
             const ghRes = await asset283(env,metaFile,60);
             if (ghRes.ok) {
               const meta = await ghRes.json();
+              if(meta.channel!==channel)throw Error('Wrong release channel');
               const savedMode = (env && env.PL_KV) ? String((await env.PL_KV.get("ota_delivery_mode_v1")) || "popup").trim().toLowerCase() : "popup";
               meta.updateMode = (savedMode === "silent") ? "silent" : "popup";
               meta.channel = channel;
@@ -6294,7 +6246,7 @@ const main281={
           if (kvMeta) return jsonResponse(liveMeta283(kvMeta));
           return jsonResponse({ status: "error", message: "OTA version unavailable for channel: " + channel }, 502);
         }
-        const zipRes = await asset283(env,zipFile,120);
+        const zipRes = await asset283(env,zipFile,0);
         if (!zipRes.ok) return new Response("OTA ZIP unavailable", { status: 502, headers: CORS_HEADERS });
         return new Response(zipRes.body, {
           status: 200,
@@ -6304,6 +6256,94 @@ const main281={
             "X-PocketLeads-OTA-Channel": channel
           })
         });
+      }
+
+      // 5G3. Authenticated OTA Delivery & Version Telemetry (stored in D1 pl_config as ota_u:<phone10>, zero schema migration)
+      if (action === "otatelemetry") {
+        const tPhone = normalizeIndianPhone10Edge(params.phone || normKey || "");
+        const tDevId = String(params.deviceId || deviceId || "").trim().slice(0, 96);
+        const tSess = String(params.sessionToken || request.headers.get("X-Session-Token") || "").trim();
+        const tAdm = String(request.headers.get("X-Admin-Token") || params.adminToken || "").trim();
+        if (!tPhone || tPhone.length !== 10 || !tDevId) {
+          return jsonResponse({ status: "error", message: "Missing phone or deviceId" }, 400);
+        }
+        let tAuthOk = false;
+        if (tAdm) {
+          const tv = await verifySignedAdminTokenEdge(edgeSecret, tAdm, getSuperAdminPhoneEdge(env), env);
+          if (tv && tv.ok && tv.phone10 === tPhone) tAuthOk = true;
+        }
+        if (!tAuthOk && tSess) {
+          const sc = await verifyStrictSessionEdge(env, tPhone, tDevId, tSess);
+          if (sc && sc.ok) {
+            const lock = await getDeviceLockRecordEdge(env, tPhone);
+            tAuthOk = boundSession(lock, tDevId, tSess);
+          }
+        }
+        if (!tAuthOk) return jsonResponse({ status: "unauthorized", recorded: false }, 401);
+
+        const allowedEvents = new Set(["heartbeat", "popup_shown", "popup_dismissed", "ota_updated", "ota_failed"]);
+        const evRaw = String(params.event || "heartbeat").trim().toLowerCase();
+        const evName = allowedEvents.has(evRaw) ? evRaw : "heartbeat";
+        const nowMs = Date.now();
+        const cfgKey = "ota_u:" + tPhone;
+        if(!(env.DB||env.PL_D1))return jsonResponse({status:'unavailable',recorded:false},503);
+        let prev = {};
+        try {
+          if (env && (env.DB || env.PL_D1)) {
+            const row = await (env.DB || env.PL_D1).prepare("SELECT v FROM pl_config WHERE k=?").bind(cfgKey).first();
+            if (row && row.v) prev = JSON.parse(row.v) || {};
+          }
+        } catch (_) { return jsonResponse({status:"error",recorded:false},503); }
+
+        const cleanStr = (v, maxLen) => String(v == null ? "" : v).trim().slice(0, maxLen);
+        const apkVersion = cleanStr(params.apkVersion, 24) || prev.apkVersion || "";
+        const apkCode = Number(params.apkCode || prev.apkCode || 0) || 0;
+        const otaVersion = cleanStr(params.otaVersion, 32) || apkVersion || prev.otaVersion || "";
+        const installedBuildId = cleanStr(params.installedBuildId, 80);
+        const targetVersion = cleanStr(params.targetVersion, 32);
+        const targetBuildId = cleanStr(params.targetBuildId, 80);
+        const mode = String(params.mode || "popup").trim().toLowerCase() === "silent" ? "silent" : "popup";
+        const deviceModel = cleanStr(params.deviceModel, 48) || prev.deviceModel || "";
+        const errMsg = cleanStr(params.error, 120);
+
+        const nextRec = Object.assign({}, prev, {
+          phone10: tPhone,
+          deviceId: tDevId,
+          deviceModel,
+          apkVersion,
+          apkCode,
+          otaVersion,
+          installedBuildId,
+          lastEvent: evName,
+          lastEventAt: nowMs,
+          lastSeenAt: nowMs
+        });
+        if (evName === "popup_shown") {
+          nextRec.popupSeenAt = nowMs;
+          nextRec.popupSeenVersion = targetVersion || otaVersion;
+          nextRec.popupSeenBuildId = targetBuildId;
+        } else if (evName === "popup_dismissed") {
+          nextRec.dismissedAt = nowMs;
+          nextRec.dismissedVersion = targetVersion || otaVersion;
+        } else if (evName === "ota_updated") {
+          nextRec.updatedAt = nowMs;
+          nextRec.updatedVersion = targetVersion || otaVersion;
+          nextRec.updatedBuildId = targetBuildId || installedBuildId;
+          nextRec.updatedMode = mode;
+          nextRec.lastError = "";
+          nextRec.failedAt = 0;
+        } else if (evName === "ota_failed") {
+          nextRec.failedAt = nowMs;
+          nextRec.lastError = errMsg || "ota_error";
+          nextRec.failedVersion = targetVersion || "";
+        }
+
+        if (env && (env.DB || env.PL_D1)) {
+          try {
+            await (env.DB || env.PL_D1).prepare("INSERT OR REPLACE INTO pl_config (k, v) VALUES (?, ?)").bind(cfgKey, JSON.stringify(nextRec)).run();
+          } catch (_) {return jsonResponse({status:"error",recorded:false},503);}
+        }
+        return jsonResponse({ status: "ok", recorded: true, event: evName }, 200);
       }
 
       if (action === "getnotifimage") {
@@ -6629,14 +6669,14 @@ const main281={
           return jsonResponse({ status: "ok", health: Object.assign({ rateLimiterActive: !!(env && env.PL_KV) }, healthReport) }, 200);
         }
         if (action === "superadminpromotebetatolive") {
-          const promRes = await promoteBetaToLiveEdge(env, "super_admin_app");
+          const promRes = await promoteBetaToLiveEdge(env, "super_admin_app", params.approvedBuild);
           if (promRes && promRes.ok) {
-            await recordAdminAuditEdge(env, tokVer.phone10, tokVer.isMasterOwner ? "Master Owner" : "Co-Admin", "Push Beta to Live", "Promoted v" + (promRes.version || "latest"));
+            await recordAdminAuditEdge(env, tokVer.phone10, tokVer.isMasterOwner ? "Master Owner" : "Co-Admin", "Push Beta to Live", "Requested v" + (promRes.promotedVersion || "latest"));
           }
           return jsonResponse(promRes, promRes.statusCode || (promRes.ok ? 200 : 400));
         }
         if (action === "superadmincheckpromotestatus") {
-          const stRes = await checkPromoteStatusEdge(env);
+          const stRes = await checkPromoteStatusEdge(env,params.promotionId);
           return jsonResponse(stRes, stRes.ok ? 200 : 502);
         }
         // v10.26.10: Master Owner (owner) ONLY — Grant/Revoke Co-Admin Role for PocketLeads Admin APK
@@ -6693,7 +6733,146 @@ const main281={
           }
           edgeOtaMetaCacheByChannel.live = { data: null, expiresAt: 0 };
           edgeOtaMetaCacheByChannel.beta = { data: null, expiresAt: 0 };
+          if (env && env.PL_KV) {
+            try { await env.PL_KV.delete("ota_meta_live_v1"); } catch (_) {}
+            try { await env.PL_KV.delete("ota_meta_beta_v1"); } catch (_) {}
+          }
           return jsonResponse({ status: "ok", mode: cleanM, message: cleanM === "silent" ? "OTA Mode set to Silent Auto Update" : "OTA Mode set to Update Popup (Update Now / Later)" }, 200);
+        }
+
+        if (action === "superadminotareport") {
+          const cmpSemverOta = (a, b) => {
+            const pa = String(a || "").replace(/^v/i, "").replace(/-.*$/, "").split(".").map(n => parseInt(n, 10) || 0);
+            const pb = String(b || "").replace(/^v/i, "").replace(/-.*$/, "").split(".").map(n => parseInt(n, 10) || 0);
+            const len = Math.max(pa.length, pb.length, 3);
+            for (let i = 0; i < len; i++) {
+              const da = pa[i] || 0;
+              const db = pb[i] || 0;
+              if (da !== db) return da > db ? 1 : -1;
+            }
+            return 0;
+          };
+          // 1. Resolve current live target release metadata
+          let liveMeta = (edgeOtaMetaCacheByChannel.live?.expiresAt>Date.now() && edgeOtaMetaCacheByChannel.live.data) || null;
+          if (!liveMeta) {
+            try {
+              const r = await asset283(env, "ota-version.json", 30);
+              if (r && r.ok) liveMeta = await r.json();
+            } catch (_) {}
+          }
+          if (!liveMeta && env && env.PL_KV) {
+            liveMeta = await kvGetJson(env, "ota_meta_live_v1");
+          }
+          const savedMode = (env && env.PL_KV) ? String((await env.PL_KV.get("ota_delivery_mode_v1")) || "popup").trim().toLowerCase() : "popup";
+          const latestVersion = String((liveMeta && liveMeta.version) || "").trim().replace(/^v/i, "");
+          const latestBuildId = String((liveMeta && liveMeta.buildId) || "").trim();
+
+          if(!latestVersion || !env || !(env.DB || env.PL_D1))return jsonResponse({status:'error',message:'NOT TESTED — check Live version and D1.'},503);
+          // 2. Load per-user OTA telemetry rows + account names from D1
+          const telRows = [];
+          const nameMap = {};
+          let totalAccounts = 0;
+          if (env && (env.DB || env.PL_D1)) {
+            try {
+              const [cfgRes, accRes] = await Promise.all([
+                (env.DB || env.PL_D1).prepare("SELECT k, v FROM pl_config WHERE k LIKE 'ota_u:%' LIMIT 5000").all(),
+                (env.DB || env.PL_D1).prepare("SELECT phone AS phone10, json_extract(profile,'$.name') AS name, 'User' AS role, enabled AS status FROM pl_accounts LIMIT 5000").all()
+              ]);
+              const accs = (accRes && accRes.results) || [];
+              totalAccounts = accs.length;
+              for (const a of accs) {
+                const p = normalizeIndianPhone10Edge(a.phone10 || "");
+                if (p) nameMap[p] = { name: String(a.name || "").trim(), role: String(a.role || ""), status: String(a.status || "") };
+              }
+              for (const r of ((cfgRes && cfgRes.results) || [])) {
+                try {
+                  const obj = JSON.parse(r.v || "{}");
+                  if (obj && obj.phone10) telRows.push(obj);
+                } catch (_) {}
+              }
+            } catch (_) {return jsonResponse({status:'error',message:'NOT TESTED — could not read D1 OTA records.'},503);}
+          }
+
+          let onLatestCount = 0;
+          let outdatedCount = 0;
+          let popupSeenCount = 0;
+          let popupDismissedCount = 0;
+          let updatedPopupCount = 0;
+          let updatedSilentCount = 0;
+          let failedCount = 0;
+
+          const users = telRows.map(u => {
+            const p10 = normalizeIndianPhone10Edge(u.phone10 || "");
+            const acc = nameMap[p10] || {};
+            const effVer = String(u.otaVersion || u.apkVersion || "").trim().replace(/^v/i, "");
+            const effClean = effVer.replace(/-.*$/, "");
+            let isLatest = false;
+            if (!latestVersion) {
+              isLatest = false;
+            } else {
+              const c = cmpSemverOta(effClean, latestVersion);
+              if (c > 0) isLatest = true;
+              else if (c === 0) {
+                // If same semver, consider latest unless an older installedBuildId is explicitly recorded against a newer latestBuildId
+                const ib = u.apkVersion===latestVersion ? '' : String(u.installedBuildId || "");
+                isLatest = (!latestBuildId || !ib || ib.endsWith("|" + latestBuildId) || ib === latestBuildId);
+              }
+            }
+            const sawLatestPopup = !!(u.popupSeenAt && (!latestVersion || cmpSemverOta(u.popupSeenVersion || "", latestVersion) >= 0));
+            const dismissedLatest = !!(u.dismissedAt && (!latestVersion || cmpSemverOta(u.dismissedVersion || "", latestVersion) >= 0) && !isLatest);
+            const updatedLatest = !!(u.updatedAt && (!latestVersion || cmpSemverOta(u.updatedVersion || "", latestVersion) >= 0));
+            const updatedMode = updatedLatest ? (u.updatedMode === "silent" ? "silent" : "popup") : "";
+            const hasActiveFailure = !!(u.failedAt && (!u.updatedAt || u.failedAt > u.updatedAt) && !isLatest);
+
+            if (isLatest) onLatestCount++; else outdatedCount++;
+            if (sawLatestPopup) popupSeenCount++;
+            if (dismissedLatest) popupDismissedCount++;
+            if (updatedLatest && updatedMode === "popup") updatedPopupCount++;
+            if (updatedLatest && updatedMode === "silent") updatedSilentCount++;
+            if (hasActiveFailure) failedCount++;
+
+            return {
+              phone10: p10,
+              name: acc.name || "",
+              role: acc.role || "",
+              deviceModel: String(u.deviceModel || "Android Device"),
+              apkVersion: String(u.apkVersion || ""),
+              currentVersion: effVer || String(u.apkVersion || "?"),
+              isLatest,
+              lastEvent: String(u.lastEvent || "heartbeat"),
+              sawLatestPopup,
+              popupSeenAt: Number(u.popupSeenAt || 0),
+              dismissedLatest,
+              updatedLatest,
+              updatedMode,
+              updatedAt: Number(u.updatedAt || 0),
+              hasActiveFailure,
+              lastError: hasActiveFailure ? String(u.lastError || "") : "",
+              lastSeenAt: Number(u.lastSeenAt || 0)
+            };
+          }).sort((a, b) => (b.lastSeenAt || 0) - (a.lastSeenAt || 0));
+
+          return jsonResponse({
+            status: "ok",
+            latest: {
+              version: latestVersion || "Unknown",
+              buildId: latestBuildId || "",
+              updateMode: savedMode === "silent" ? "silent" : "popup"
+            },
+            summary: {
+              totalTracked: users.length,
+              totalAccounts,
+              onLatestCount,
+              outdatedCount,
+              popupSeenCount,
+              popupDismissedCount,
+              updatedPopupCount,
+              updatedSilentCount,
+              updatedTotalCount: updatedPopupCount + updatedSilentCount,
+              failedCount
+            },
+            users
+          }, 200);
         }
         const actorLabel = tokVer.isMasterOwner ? "Master Owner" : "Co-Admin";
         if (action === "superadminmanageedgeconfig") {
@@ -6779,6 +6958,12 @@ const main281={
           return jsonResponse({ status: "ok", message: (unban ? "Unbanned " : "Banned phone & devices for ") + p10 + "." }, 200);
         }
 
+        if(action==='superadminupdateuser'&&params.renewPlan){
+          const phone=normalizeIndianPhone10Edge(params.targetPhone);
+          if(!phone||params.targetId||!tokVer.isMasterOwner)return jsonResponse({status:'denied',message:'Owner renewal only.'},403);
+          if((await getBannedRegistryEdge(env)).phones.includes(phone))return jsonResponse({status:'denied',message:'Unban this account before renewal.'},403);
+          params.renewScale=!!isScale;
+        }
         if(isScale&&(action==='superadmindeleteuser'||(action==='superadminupdateuser'&&
             ((params.availableCredit!=null&&params.availableCredit!=='')||Number(params.creditDelta??params.addCredits)<0)))){
           const target=normalizeLicenceKey(params.targetId||params.targetPhone||params.phone||'');
@@ -6886,6 +7071,13 @@ const main281={
         }
 
         const saRes = await gas283(gasUrl, params, 28000);
+        if(action==='superadminupdateuser'&&params.renewPlan&&saRes?.status==='ok'){
+          if(!saRes.renewed)return jsonResponse({status:'error',message:'Update Apps Script to v10.28.9 before renewal.'},409);
+          if(isScale&&saRes.synced){
+            const updated=await env.DB.prepare('SELECT enabled FROM pl_accounts WHERE phone=?').bind(normalizeIndianPhone10Edge(params.targetPhone)).first();
+            if(!updated?.enabled){saRes.synced=false;saRes.message='Saved in Sheet. Wallet sync pending. Do not add credits again.';}
+          }
+        }
         if(action==='superadminlistphonepushes' && Array.isArray(saRes?.pushes) && env.PL_KV){
           if(isScale){
             const stats=await batchPushCounts(env,saRes.pushes).catch(()=>null);
@@ -7213,36 +7405,41 @@ const main281={
       const gasUrl = (env && env.GAS_BACKEND_URL) || DEFAULT_GAS_BACKEND_URL;
       const edgeSecret = getConfiguredEdgeSecret(env);
       env=await commercialEnv(env);
-      if(env.DB&&(env.commercial.raw||scaleOn(env))){
-        if(event.cron==='* * * * *')await stmt(env.DB,"INSERT OR REPLACE INTO pl_config(k,v) VALUES('cron_seen',?)",String(Date.now())).run();
-        if(scaleOn(env)&&!env.commercial.state.paused)await ensureCommercialSchema(env.DB);
+      const nowMs = Date.now();
+      const nowUtc = new Date(nowMs);
+      const utcMin = nowUtc.getUTCMinutes();
+      const isScaleActive = scaleOn(env);
+      if(env.DB&&(env.commercial.raw||isScaleActive)){
+        if(event.cron==='* * * * *')await stmt(env.DB,"INSERT OR REPLACE INTO pl_config(k,v) VALUES('cron_seen',?)",String(nowMs)).run();
+        if(isScaleActive&&!env.commercial.state.paused)await ensureCommercialSchema(env.DB);
       }
-      if(env.commercial.state.until>Date.now())return;
-      if(scaleOn(env)&&new Date().getUTCMinutes()%10===7){
+      if(env.commercial.state.until>nowMs)return;
+      const cachedPolicy = isScaleActive ? await scalePolicy(env) : null;
+      if(isScaleActive&&utcMin%10===7){
         try{
-          await env.DB.prepare("DELETE FROM pl_api_cache WHERE id IN (SELECT id FROM pl_api_cache WHERE expires<=? ORDER BY expires LIMIT 500)").bind(Date.now()).run();
-          const paid=(await scalePolicy(env)).plan==='paid';
-          const use=(await scalePolicy(env)).totals;
+          await env.DB.prepare("DELETE FROM pl_api_cache WHERE id IN (SELECT id FROM pl_api_cache WHERE expires<=? ORDER BY expires LIMIT 500)").bind(nowMs).run();
+          const paid=cachedPolicy.plan==='paid';
+          const use=cachedPolicy.totals||{};
           const loops=paid?4:(use.observed_writes||0)>=80000?0:1;
-          await stmt(env.DB,"DELETE FROM pl_config WHERE k LIKE 'guard:%' AND CAST(substr(k,7,10) AS INTEGER)<?",Math.floor(Date.now()/1000)).run();
-          await stmt(env.DB,"DELETE FROM pl_events WHERE id LIKE 'probe:%' AND until_ms<?",Date.now()).run();
-          for(let i=0;i<loops;i++)if(await archiveSettled(env.DB,Date.now())<500)break;
+          await stmt(env.DB,"DELETE FROM pl_config WHERE k LIKE 'guard:%' AND CAST(substr(k,7,10) AS INTEGER)<?",Math.floor(nowMs/1000)).run();
+          await stmt(env.DB,"DELETE FROM pl_events WHERE id LIKE 'probe:%' AND until_ms<?",nowMs).run();
+          for(let i=0;i<loops;i++)if(await archiveSettled(env.DB,nowMs)<500)break;
         }catch(_){console.warn('Cleanup pending');}
       }
-      if(env.DB && new Date().getUTCMinutes()===7){
-        await stmt(env.DB,'DELETE FROM pl_dispatch WHERE claimed<?',Date.now()-604800000).run().catch(()=>{});
+      if(env.DB && utcMin===7){
+        await stmt(env.DB,'DELETE FROM pl_dispatch WHERE claimed<?',nowMs-604800000).run().catch(()=>{});
       }
-      if(scaleOn(env) && edgeSecret){
-        const policy=await scalePolicy(env);
-        if(Math.floor(Date.now()/60000)%policy.syncMinutes===0)await scaleSync(env,gasUrl,edgeSecret).catch(e=>console.warn('Sync retry pending',e.message));
-        if(!env.commercial.state.paused&&new Date().getUTCMinutes()%15===0){
+      if(isScaleActive && edgeSecret){
+        if(Math.floor(nowMs/60000)%cachedPolicy.syncMinutes===0)await scaleSync(env,gasUrl,edgeSecret).catch(e=>console.warn('Sync retry pending',e.message));
+        if(!env.commercial.state.paused&&utcMin%30===0){
           const mirror=await callAppsScriptBackend(gasUrl,{action:'cfEdgePullFullMirror',edgeSecret},20000).catch(()=>null);
-          if(mirror?.users)await importWallets(env,mirror.users,Number(mirror.syncedAt)||Date.now());
+          if(mirror?.users)await importWallets(env,mirror.users,Number(mirror.syncedAt)||nowMs);
         }
-        if(new Date().getUTCHours()===1&&new Date().getUTCMinutes()===0){
-          await stmt(env.DB,'DELETE FROM pl_slots WHERE until_ms<?',Date.now()).run();
-          await stmt(env.DB,'DELETE FROM pl_push WHERE ts<?',Date.now()-90*86400000).run();
-          await stmt(env.DB,'DELETE FROM pl_usage WHERE day<?',new Date(Date.now()-35*86400000).toISOString().slice(0,10)).run();
+        if(nowUtc.getUTCHours()===1&&utcMin===0){
+          await stmt(env.DB,'DELETE FROM pl_slots WHERE until_ms<?',nowMs).run();
+          await stmt(env.DB,'DELETE FROM pl_push WHERE ts<?',nowMs-90*86400000).run();
+          await stmt(env.DB,'DELETE FROM pl_usage WHERE day<?',new Date(nowMs-35*86400000).toISOString().slice(0,10)).run();
+          // Retain compact receipts for replay protection, including delayed offline saves.
         }
       }
       // 1. Recover & drain any pending credit write queue or DLQ from PL_KV (zero lost credits on isolate restart)
@@ -7266,12 +7463,9 @@ const main281={
 
 function resolvePrivateDownloadUrlsEdge(env) {
   const gdriveApkId = String((env && env.GDRIVE_APK_FILE_ID) || "1nkNFvHMC7uwp65oAXvjq4inHddgB29eG").trim();
-  const gdriveExeId = String((env && env.GDRIVE_EXE_FILE_ID) || "1aNTcpFq9thtopptsQOJcFsZSGmiQzcNi").trim();
   const apkUrl = String((env && env.APK_DOWNLOAD_URL) || "").trim() ||
     (gdriveApkId ? ("https://drive.usercontent.google.com/download?id=" + encodeURIComponent(gdriveApkId) + "&export=download&confirm=t") : "");
-  const exeUrl = String((env && env.EXE_DOWNLOAD_URL) || "").trim() ||
-    (gdriveExeId ? ("https://drive.usercontent.google.com/download?id=" + encodeURIComponent(gdriveExeId) + "&export=download&confirm=t") : "");
-  return { apkUrl, exeUrl };
+  return { apkUrl };
 }
 
 const RAZORPAY_PLANS_PAISE_V1 = {
@@ -7487,60 +7681,40 @@ async function handleRazorpayWebhookEdge(request, env, ctx, gasUrl, edgeSecret) 
 
 
 // ============================================================================
-// v10.25.14 TRUE 1-TAP DIRECT APK / EXE DOWNLOAD PROXY (BYPASSES GDRIVE WARNING!)
-// Usage:
-//   https://pocketleads-edge.samimn7890.workers.dev/download/apk?id=<GDRIVE_FILE_ID>
-//   (or set Cloudflare Worker Secret GDRIVE_APK_FILE_ID / GDRIVE_EXE_FILE_ID)
-// ============================================================================
+// Android package download.
 async function handleDirectAppDownloadEdge(request, env, reqUrl) {
-  const isExe = reqUrl.pathname.toLowerCase().endsWith("/download/exe");
-  // Instant Cloudflare Edge CDN Cache (serves 5.9MB APK in <0.5s instead of waiting on Google Drive!)
-  const cache = caches.default;
-  const cacheKey = new Request(reqUrl.toString(), { method: "GET" });
-  const bypassCache = reqUrl.searchParams.get("fresh") === "1";
-  if (!bypassCache) {
-    try {
-      const cachedResp = await cache.match(cacheKey);
-      if (cachedResp) return cachedResp;
-    } catch (_) {}
+  // Serve only the APK pinned to the approved live metadata. Never forward a warning page.
+  const cache=caches.default;
+  const filename="PocketLeads-PRO.apk",mime="application/vnd.android.package-archive";
+  let resp,live;
+  try{
+    const m=await asset283(env,'ota-version.json',30);
+    if(!m.ok)throw Error();
+    live=await m.json();
+    if(live.channel!=='live')throw Error();
+  }catch(_){return new Response('Live release unavailable. Retry shortly.',{status:503});}
+  const hash=String(live.apkSha256||'');
+  const cacheKey=new Request(reqUrl.origin+'/download/apk?release='+encodeURIComponent(hash||live.buildId),{method:'GET'});
+  const cached=await cache.match(cacheKey).catch(()=>null);
+  if(cached)return cached;
+  if(hash){
+    if(!live.approvedBeta||!/^[0-9a-f]{64}$/.test(hash))return new Response('Invalid release',{status:503});
+    const repo=String(env.OTA_GITHUB_REPO||'sh491333-arch/pocketleads-ota');
+    if(!/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i.test(repo))return new Response('Release configuration missing',{status:503});
+    resp=await fetch('https://github.com/'+repo+'/releases/download/android-'+hash+'/'+filename,{redirect:'follow'});
+  }else{
+    // Legacy production APK until the first pinned promotion.
+    const id=String(env.GDRIVE_APK_FILE_ID||'1nkNFvHMC7uwp65oAXvjq4inHddgB29eG');
+    resp=await fetch('https://drive.usercontent.google.com/download?id='+encodeURIComponent(id)+'&export=download',{redirect:'follow'});
   }
-  const filename = isExe ? "PocketLeads-PRO-Setup.exe" : "PocketLeads-PRO.apk";
-  const mime = isExe ? "application/octet-stream" : "application/vnd.android.package-archive";
-
-  const envId = String((env && (isExe ? env.GDRIVE_EXE_FILE_ID : env.GDRIVE_APK_FILE_ID)) || (isExe ? "1aNTcpFq9thtopptsQOJcFsZSGmiQzcNi" : "1nkNFvHMC7uwp65oAXvjq4inHddgB29eG")).trim();
-  const fileId = envId;
-  if (!fileId) {
-    return new Response("Download link not configured yet. Please contact support.", { status: 404 });
+  if(!resp.ok||/html/i.test(resp.headers.get('content-type')||''))return new Response('Download unavailable. Check the release in Support.',{status:502});
+  const data=await resp.arrayBuffer();
+  if(data.byteLength<1024||new DataView(data).getUint16(0)!==0x504b)return new Response('Invalid download',{status:502});
+  if(hash){
+    const actual=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data)),b=>b.toString(16).padStart(2,'0')).join('');
+    if(actual!==hash)return new Response('Release integrity check failed',{status:502});
   }
-
-  const baseDriveUrl = "https://drive.usercontent.google.com/download?id=" + encodeURIComponent(fileId) + "&export=download&confirm=t";
-  let resp = await fetch(baseDriveUrl, {
-    redirect: "follow",
-    headers: { "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36" }
-  });
-
-  // If Google Drive still returns the HTML virus-scan warning page, auto-extract confirm + uuid and fetch the real binary!
-  const ct = String(resp.headers.get("content-type") || "").toLowerCase();
-  if (ct.includes("text/html")) {
-    const html = await resp.text();
-    const uuidMatch = html.match(/name="uuid"\s+value="([^"]+)"/i) || html.match(/uuid=([a-zA-Z0-9_-]+)/i);
-    const confirmMatch = html.match(/name="confirm"\s+value="([^"]+)"/i) || html.match(/confirm=([a-zA-Z0-9_-]+)/i);
-    const confirmVal = (confirmMatch && confirmMatch[1]) ? confirmMatch[1] : "t";
-    let confirmedUrl = "https://drive.usercontent.google.com/download?id=" + encodeURIComponent(fileId) + "&export=download&confirm=" + encodeURIComponent(confirmVal);
-    if (uuidMatch && uuidMatch[1]) {
-      confirmedUrl += "&uuid=" + encodeURIComponent(uuidMatch[1]);
-    }
-    resp = await fetch(confirmedUrl, {
-      redirect: "follow",
-      headers: { "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36" }
-    });
-  }
-
-  const finalCt = String(resp.headers.get("content-type") || "").toLowerCase();
-  if (!resp.ok || finalCt.includes("text/html")) {
-    return new Response("Unable to download file right now (Google Drive returned " + (finalCt.includes("text/html") ? "HTML warning/quota page" : ("HTTP " + resp.status)) + "). Please retry or contact support.", { status: 502 });
-  }
-
+  resp=new Response(data);
   const outHeaders = new Headers();
   outHeaders.set("Content-Type", mime);
   outHeaders.set("Content-Disposition", `attachment; filename="${filename}"`);
