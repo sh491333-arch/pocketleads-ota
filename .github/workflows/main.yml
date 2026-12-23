@@ -39,6 +39,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   build-apk:
@@ -151,13 +152,11 @@ jobs:
           def version(v):
               if not re.fullmatch(r'\d+\.\d+\.\d+',v): raise ValueError('Invalid release version')
               return tuple(map(int,v.split('.')))
-          if version(ver)<version(nativeVersion):raise ValueError('UI older than native build')
+          if version(ver)!=version(nativeVersion):raise ValueError('Every user release needs a matching APK versionName')
           if promote_beta and (ver!=beta_meta['version'] or nativeCode!=beta_meta['versionCode']):raise ValueError('Beta version drift')
           if Path('ota-version.json').exists():
               old=json.loads(Path('ota-version.json').read_text())
-              if version(ver)<=version(old['version']) or nativeCode<old['versionCode']:raise ValueError('Live must advance')
-              if nativeCode==old['versionCode'] and old.get('engineSha256')!=hashlib.sha256(engine_zip.read_bytes()).hexdigest():raise ValueError('Changed Android code needs new versionCode')
-
+              if version(ver)<=version(old['version']) or nativeCode<=old['versionCode']:raise ValueError('Live must advance')
           ts = datetime.datetime.utcnow().strftime("%Y%m%d%H%M%S")
           bid = f"{ver}-{ts}-v49"
           zbytes = Path(target_zip).read_bytes()
@@ -180,7 +179,7 @@ jobs:
               "sizeBytes": len(zbytes),
               "updatedAt": now_iso,
               "releasedAt": now_iso,
-              "releaseNotes": f"v{ver} ({ota_channel.upper()}): SHA-256 Verified OTA + Auto-Rollback + Persistent Edge KV.",
+              "releaseNotes": f"v{ver} ({ota_channel.upper()}): Verified Android release.",
               "engineSha256":hashlib.sha256(engine_zip.read_bytes()).hexdigest(),
               "stripSha256":hashlib.sha256(Path('customer_assets.py').read_bytes()).hexdigest(),
               "customerSha256":candidate_sha,
@@ -222,6 +221,7 @@ jobs:
           distribution: 'temurin'
 
       - name: Setup Gradle
+        if: ${{ github.event.inputs.promote_beta_to_live != 'true' }}
         uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: '8.5'
@@ -266,6 +266,7 @@ jobs:
           fi
 
       - name: Ensure google-services.json Supports Both Customer & Admin Package IDs
+        if: ${{ github.event.inputs.promote_beta_to_live != 'true' }}
         run: |
           python3 - << 'PYEOF'
           import json, copy
@@ -281,7 +282,7 @@ jobs:
               raise SystemExit('Supply Firebase google-services.json for both Android clients')
           PYEOF
 
-      - name: Build Signed Dual APKs (PocketLeads Admin + Clean Customer PocketLeads PRO)
+      - name: Build Beta or verify the approved signed APKs
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
@@ -289,17 +290,35 @@ jobs:
           PROMOTING: ${{ github.event.inputs.promote_beta_to_live || 'false' }}
           REQUIRE_RELEASE_KEYSTORE: "true"
         run: |
-          # 1. Build PocketLeads Admin APK (includes Super Admin Control Panel & Beta Channel)
-          gradle assembleAdminRelease --no-daemon --stacktrace
-          cp app/build/outputs/apk/admin/release/app-admin-release.apk PocketLeads-Admin-Beta.apk
+          set -euo pipefail
+          if [[ "$PROMOTING" == true ]]; then
+            # Retrieve exactly the APK that the owner could test, never rebuild it on promotion.
+            run_id=$(jq -er '.betaRunId | strings | select(test("^[0-9]+$"))' ota-version-beta.json)
+            expected=$(jq -er '.apkSha256 | strings | select(test("^[a-f0-9]{64}$"))' ota-version-beta.json)
+            test "$(jq -r .approvedBeta ota-version.json)" = "$(jq -r .buildId ota-version-beta.json)"
+            mkdir -p "$RUNNER_TEMP/tested"
+            GH_TOKEN="${{ github.token }}" gh run download "$run_id" -n PocketLeads-PRO-APK-Download -D "$RUNNER_TEMP/tested" || {
+              echo "::error::Tested APK unavailable. Build and test a new Beta before approval."; exit 1;
+            }
+            cp "$RUNNER_TEMP/tested/PocketLeads-Admin-Beta.apk" PocketLeads-Admin-Beta.apk
+            cp "$RUNNER_TEMP/tested/PocketLeads-PRO.apk" PocketLeads-PRO.apk
+            echo "$expected  PocketLeads-PRO.apk" | sha256sum -c -
+          else
+            gradle assembleAdminRelease assembleCustomerRelease --no-daemon --stacktrace
+            cp app/build/outputs/apk/admin/release/app-admin-release.apk PocketLeads-Admin-Beta.apk
+            cp app/build/outputs/apk/customer/release/app-customer-release.apk PocketLeads-PRO.apk
+          fi
 
-          gradle assembleCustomerRelease --no-daemon --stacktrace
-          cp app/build/outputs/apk/customer/release/app-customer-release.apk PocketLeads-PRO.apk
-
+          if [[ "$PROMOTING" == true ]]; then
+            checked=$(jq -er '.adminSha256 | strings | select(test("^[a-f0-9]{64}$"))' ota-version-beta.json)
+            echo "$checked  PocketLeads-Admin-Beta.apk" | sha256sum -c -
+            jq -e '.qc.scanPassed == true' ota-version-beta.json >/dev/null
+          fi
           sdk=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
           set -euo pipefail
           : "${PL_SIGNER_SHA256:?Missing expected signer}"
-          for package in PocketLeads-PRO.apk PocketLeads-Admin-Beta.apk; do
+          packages=(PocketLeads-PRO.apk PocketLeads-Admin-Beta.apk)
+          for package in "${packages[@]}"; do
             echo "Verifying release certificate for $package"
             "$sdk" verify --print-certs --print-certs-pem "$package" > "$RUNNER_TEMP/cert-info"
             python3 - "$package" "$RUNNER_TEMP/cert-info" "$RUNNER_TEMP/release.der" <<'CERTCHECK'
@@ -325,9 +344,12 @@ jobs:
           print(package, "release certificate verified")
           CERTCHECK
             manifest=$("$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$package")
-            if grep -Eq 'REQUEST_INSTALL_PACKAGES|INSTALL_PACKAGES|REQUEST_DELETE_PACKAGES' <<< "$manifest"; then echo "Unexpected installer permission"; exit 1; fi
+            if grep -Eq 'android[.]permission[.](INSTALL_PACKAGES|DELETE_PACKAGES|REQUEST_DELETE_PACKAGES)"' <<< "$manifest"; then exit 1; fi
+            if [[ "$package" != "PocketLeads-Admin-Beta.apk" ]]; then
+              grep -Fq 'android.permission.REQUEST_INSTALL_PACKAGES' <<< "$manifest" || exit 1
+            elif grep -Fq 'android.permission.REQUEST_INSTALL_PACKAGES' <<< "$manifest"; then exit 1; fi
           done
-          sha256sum PocketLeads-PRO.apk PocketLeads-Admin-Beta.apk > SHA256SUMS.txt
+          sha256sum "${packages[@]}" > SHA256SUMS.txt
           echo "Signing certificate SHA-256 $PL_SIGNER_SHA256" >> "$GITHUB_STEP_SUMMARY"
           cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
           python3 - <<'PYCODE'
@@ -354,11 +376,21 @@ jobs:
           data=json.loads(m.read_text())
           import hashlib
           data['apkSha256']=hashlib.sha256(Path('PocketLeads-PRO.apk').read_bytes()).hexdigest()
+          data['apkBytes']=Path('PocketLeads-PRO.apk').stat().st_size
+          if os.getenv('PROMOTING')=='true':
+              tested=json.loads(Path('ota-version-beta.json').read_text())
+              if data['apkSha256']!=tested['apkSha256'] or data['approvedBeta']!=tested['buildId']:
+                  raise ValueError('Approved APK mismatch')
+              data['betaRunId']=tested['betaRunId']
+          else:
+              data['adminSha256']=hashlib.sha256(Path('PocketLeads-Admin-Beta.apk').read_bytes()).hexdigest()
+              data['betaRunId']=os.environ['GITHUB_RUN_ID']
           data['qc'].update(releaseKeystoreSigned=True,firebaseGoogleServices=True,customerAssetsChecked=True)
           m.write_text(json.dumps(data,indent=2))
           PYCODE
 
       - name: Scan both release APKs before upload
+        if: ${{ github.event.inputs.promote_beta_to_live != 'true' }}
         shell: bash
         timeout-minutes: 12
         run: |
@@ -368,14 +400,19 @@ jobs:
           sudo systemctl stop clamav-freshclam || true
           for attempt in 1 2 3; do sudo freshclam && break; if [ "$attempt" = 3 ]; then exit 1; fi; sleep 20; done
           clamscan --version
-          clamscan --scan-archive=yes --alert-exceeds-max=yes --max-filesize=100M --max-scansize=400M PocketLeads-PRO.apk PocketLeads-Admin-Beta.apk
+          packages=(PocketLeads-PRO.apk PocketLeads-Admin-Beta.apk)
+          clamscan --scan-archive=yes --alert-exceeds-max=yes --max-filesize=100M --max-scansize=400M "${packages[@]}"
           sha256sum -c SHA256SUMS.txt
+          jq '.qc.scanPassed = true' ota-version-beta.json > checked.json
+          mv checked.json ota-version-beta.json
           echo "Both APKs passed ClamAV. Play Protect and Defender review are separate." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload checked dual APKs and hashes
+        if: ${{ github.event.inputs.promote_beta_to_live != 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: PocketLeads-PRO-APK-Download
+          overwrite: true
           path: |
             PocketLeads-PRO.apk
             PocketLeads-Admin-Beta.apk
@@ -396,6 +433,14 @@ jobs:
           fi
           gh release download "$tag" -p PocketLeads-PRO.apk -D "$RUNNER_TEMP/approved"
           cmp PocketLeads-PRO.apk "$RUNNER_TEMP/approved/PocketLeads-PRO.apk"
+          # Verify the same unauthenticated download path used by the edge.
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/PocketLeads-PRO.apk"
+          for pause in 0 3 8; do
+            sleep "$pause"
+            if curl -fsSL --proto '=https' --max-time 60 "$url" -o "$RUNNER_TEMP/public.apk" && cmp -s PocketLeads-PRO.apk "$RUNNER_TEMP/public.apk"; then exit 0; fi
+          done
+          echo "::error::Customer download not verified. Live unchanged."
+          exit 1
       - name: Publish OTA Update (Channel-Isolated + Strict Push Verification)
         env:
           OTA_CHANNEL: ${{ github.event.inputs.ota_channel || 'beta' }}

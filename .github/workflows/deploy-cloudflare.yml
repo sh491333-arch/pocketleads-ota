@@ -50,5 +50,6 @@ jobs:
     if: inputs.mode != 'check' && inputs.build_beta
     permissions:
       contents: write
+      actions: read
     uses: ./.github/workflows/main.yml
     secrets: inherit
