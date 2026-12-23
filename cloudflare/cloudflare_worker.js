@@ -1,4 +1,4 @@
-/** PocketLeads PRO v10.28.3 beta. Setup, migration and test scope are in START-HERE.md.
+/** PocketLeads PRO v10.28.14. Setup, migration and test scope are in START-HERE.md.
  * Capacity is a target. Measured live concurrency depends on upstream providers and quotas.
  */
 
@@ -861,7 +861,7 @@ function buildEdgeHealthStatus(env) {
   if (!bindings.SUPER_ADMIN_PHONE_ENV) warnings.push("SUPER_ADMIN_PHONE secret not set (owner login disabled).");
   return {
     status: warnings.length === 0 ? "healthy" : "degraded",
-    version: "10.28.9",
+    version: "10.28.14",
     bindings,
     warnings,
     timestamp: new Date().toISOString()
@@ -1970,26 +1970,10 @@ async function promoteBetaToLiveEdge(env, triggeredBy = "super_admin", approvedB
   const ghRepo = String((env && env.GITHUB_OTA_REPO) || "sh491333-arch/pocketleads-ota").trim();
   const ghBranch = String((env && env.GITHUB_OTA_BRANCH) || "main").trim();
 
-  // 1. Anti-double-click 60s cooldown lock via PL_KV
-  if (env && env.PL_KV) {
-    try {
-      const lockRaw = await env.PL_KV.get("ota_promote_lock_v1");
-      if (lockRaw) {
-        const lockAge = Math.round((Date.now() - Number(lockRaw)) / 1000);
-        if (lockAge >= 0 && lockAge < 60) {
-          return {
-            ok: false,
-            statusCode: 429,
-            reason: "promote_cooldown",
-            message: "Promotion abhi " + lockAge + "s pehle start hua hai. Double-click se bachne ke liye " + (60 - lockAge) + "s wait karein."
-          };
-        }
-      }
-    } catch (_) {}
-  }
-
+  const db=env.DB||env.PL_D1;
+  if(!db)return {ok:false,statusCode:503,message:'Release tracking requires D1. Check setup.'};
   // 2. Pre-flight verify that ota-version-beta.json exists & has a valid SHA-256
-  let betaMeta = null;
+  let betaMeta = null,liveCode14=0;
   try {
     const br = await asset283(env,'ota-version-beta.json',0);
     if (!br.ok) {
@@ -1997,6 +1981,16 @@ async function promoteBetaToLiveEdge(env, triggeredBy = "super_admin", approvedB
     }
     betaMeta = await br.json();
     if(!approvedBuild||approvedBuild!==betaMeta?.buildId)return {ok:false,statusCode:409,message:'Beta changed. Refresh and test this exact build before approving.'};
+    if(!betaMeta?.qc?.scanPassed || !/^[a-f0-9]{64}$/.test(betaMeta.apkSha256||'') ||
+       !/^[a-f0-9]{64}$/.test(betaMeta.adminSha256||'') || !/^\d+$/.test(betaMeta.betaRunId||'')){
+      return {ok:false,statusCode:409,message:'Build and test a fresh signed Beta with both checked APKs before publishing.'};
+    }
+    const current=await asset283(env,'ota-version.json',0);
+    if(!current.ok && current.status!==404)throw Error('Live status unavailable');
+    const existing=current.ok?await current.json():null;
+    liveCode14=Number(existing?.versionCode||0);
+    if(existing && liveCode14>=Number(betaMeta.versionCode))
+      return {ok:false,statusCode:409,message:'This version is already Live or superseded. Refresh the release panel.'};
     if (!betaMeta || !betaMeta.version || !betaMeta.sha256) {
       return { ok: false, statusCode: 400, reason: "beta_manifest_invalid", message: "Beta manifest incomplete hai (version ya SHA-256 missing). Promotion roka gaya." };
     }
@@ -2005,6 +1999,36 @@ async function promoteBetaToLiveEdge(env, triggeredBy = "super_admin", approvedB
   }
 
   const promotionId=crypto.randomUUID();
+  const record=JSON.stringify({id:promotionId,beta:approvedBuild,at:Date.now(),code:betaMeta.versionCode});
+  // Atomically claim the job before dispatch. A repeat request follows the owner's existing run.
+  const release=async()=>db.prepare("DELETE FROM pl_config WHERE k='release_active14' AND v=?").bind(record).run();
+  try{
+    const old=await db.prepare("SELECT v FROM pl_config WHERE k='release_active14'").first();
+    if(old?.v){
+      const prior=JSON.parse(old.v);
+      const elapsed=Date.now()-prior.at;
+      const state=elapsed>15000?await checkPromoteStatusEdge(env,prior.id):null;
+      const terminal=state?.ok&&state.runStatus==='completed';
+      const absent=elapsed>7200000&&state?.ok&&state.runStatus==='unknown'&&state.completeList;
+      if(terminal&&prior.beta===approvedBuild&&(state.conclusion==='success'||state.published))
+        return {ok:false,statusCode:409,message:'Release already published. Refresh Live status.'};
+      if(terminal||absent||(state?.runStatus==="unknown"&&liveCode14>=prior.code&&prior.beta!==approvedBuild)){
+        await db.prepare("DELETE FROM pl_config WHERE k='release_active14' AND v=?").bind(old.v).run();
+      }
+    }
+    const claim=await db.prepare("INSERT OR IGNORE INTO pl_config(k,v) VALUES('release_active14',?)").bind(record).run();
+    if(claim.meta?.changes!==1){
+      const active=JSON.parse((await db.prepare("SELECT v FROM pl_config WHERE k='release_active14'").first()).v);
+      if(active.beta!==approvedBuild)return {ok:false,statusCode:409,message:'Another release is in progress. Check GitHub Actions.'};
+      return {ok:true,status:'ok',statusCode:200,reused:true,promotionId:active.id,betaBuildId:active.beta,
+        promotedVersion:betaMeta.version,message:'Following the existing publish job.'};
+    }
+    // A queued hint cannot be sent until the exact approved manifest is Live.
+    if(!await queueRelease13(env,betaMeta))throw Error('Release queue unavailable');
+  }catch(error){
+    await release().catch(()=>{});
+    return {ok:false,statusCode:503,message:'Could not reserve the release in D1. Check setup.'};
+  }
   // 3. Dispatch GitHub Actions workflow_dispatch (promote_beta_to_live = true -> LIVE!)
   try {
     const apiUrl = "https://api.github.com/repos/" + ghRepo + "/actions/workflows/main.yml/dispatches";
@@ -2039,16 +2063,20 @@ async function promoteBetaToLiveEdge(env, triggeredBy = "super_admin", approvedB
       };
       if (env && env.PL_KV) {
         try {
-          await env.PL_KV.put("ota_promote_lock_v1", String(nowMs), { expirationTtl: 90 });
+
           await kvPutJson(env, "ota_last_promote_v1", rec, 30 * 86400);
         } catch (_) {}
       }
+      rec.pushQueued=true;
       return Object.assign({
         ok: true,
         statusCode: 200,
         status: "ok",
         message: "1-Click Live Promotion started for v" + betaMeta.version + "! Waiting for GitHub to confirm publication."
       }, rec);
+    }
+    if(ghRes.status>=400&&ghRes.status<500&&ghRes.status!==408){
+      await release().catch(()=>{});
     }
     const errTxt = await ghRes.text().catch(() => "");
     return {
@@ -2090,7 +2118,7 @@ async function checkPromoteStatusEdge(env, id) {
     if (!r.ok) return { ok: false, status: "error", message: "GitHub HTTP " + r.status };
     const j = await r.json();
     const run = (j && Array.isArray(j.workflow_runs) && j.workflow_runs.find(row=>row.display_title==='Live '+id))||null;
-    if (!run) return { ok: true, status: "ok", runStatus: "unknown", conclusion: null };
+    if (!run) return { ok: true, status: "ok", runStatus: "unknown", completeList: Array.isArray(j.workflow_runs)&&j.workflow_runs.length<30, conclusion: null };
     if (run.status === "completed" && run.conclusion === "success") {
       edgeOtaMetaCacheByChannel.live = { data: null, expiresAt: 0 };
       try { if (env && env.PL_KV) await env.PL_KV.delete("ota_meta_live_v1"); } catch (_) {}
@@ -2689,8 +2717,8 @@ const CORS_HEADERS = {
 function jsonResponse(obj, status = 200) {
   const payload = Object.assign({}, obj || {}, {
     backend: "PocketLeadsBackend",
-    version: obj?.version || "10.28.9",
-    workerVersion:"10.28.9",
+    version: obj?.version || "10.28.14",
+    workerVersion:"10.28.14",
     edgeAccelerated: true
   });
   return new Response(JSON.stringify(payload), {
@@ -4311,7 +4339,7 @@ async function commercialAdmin(env,action,p,gasUrl,edgeSecret){
       const sample=scaleOn(env)?await scalePolicy(env):null;
       return jsonResponse({status:'ok',bound:!!db,active:state.active,paused:state.paused,cron:ready,
         lastCron:tick,verifiedAt:state.verifiedAt||0,accounts:state.accounts??null,locked:state.until>now,
-        measured:sample?{reads:sample.totals.observed_reads||0,writes:sample.totals.observed_writes||0,calls:sample.totals.observed_calls||0,plan:sample.plan}:null,estimate:sample?.estimated??null,budget:sample?.budget??null,schemaVersion:'10.28.3',version:'10.28.9'});
+        measured:sample?{reads:sample.totals.observed_reads||0,writes:sample.totals.observed_writes||0,calls:sample.totals.observed_calls||0,plan:sample.plan}:null,estimate:sample?.estimated??null,budget:sample?.budget??null,schemaVersion:'10.28.3',version:'10.28.14'});
     }
     if(!db)return fail('CONNECT_DB');
     if(!env.PL_KV||!edgeSecret||edgeSecret.length<8)return fail('CHECK_EXISTING_BINDINGS');
@@ -4408,10 +4436,76 @@ export default {
   },
   async scheduled(event,env,ctx){
     const scoped=watchD1(env);
+    if(event.cron==='* * * * *')ctx.waitUntil(notifyRelease13(scoped).catch(()=>console.warn('Release push deferred')));
     try{return await main281.scheduled(event,scoped,ctx);}
     finally{if(scoped.meter?.active)saveObservations(scoped,ctx,true);}
   }
 };
+// Customer release hints contain no credentials or install URL. Always recheck Live on device.
+async function releaseStatus14(env,code){
+  try{
+    const db=env.DB||env.PL_D1;
+    const get=async k=>JSON.parse((await db.prepare("SELECT v FROM pl_config WHERE k=?").bind(k).first())?.v||'null');
+    if(await get('release_sent13:'+code))return 'FCM accepted';
+    const task=await get('release_pending13');
+    if(task?.code===code){
+      if(task.until<Date.now())return 'Expired';
+      return task.error?'Failed, retry pending ('+task.error+')':task.next?'Sending':'Queued';
+    }
+    return (await get('release_expired14:'+code))?'Expired':'No alert recorded';
+  }catch(_){return 'Status unavailable';}
+}
+async function queueRelease13(env,beta){
+  const db=env.DB||env.PL_D1;
+  if(!db)return false;
+  const pending=JSON.stringify({beta:beta.buildId,code:beta.versionCode,hash:beta.apkSha256,until:Date.now()+7200000});
+  await db.prepare("INSERT OR REPLACE INTO pl_config(k,v) VALUES('release_pending13',?)").bind(pending).run();
+  return true;
+}
+async function notifyRelease13(env){
+  const db=env.DB||env.PL_D1;
+  if(!db)return;
+  const row=await db.prepare("SELECT v FROM pl_config WHERE k='release_pending13'").first();
+  if(!row?.v)return;
+  const task=JSON.parse(row.v),now=Date.now();
+  const clear=()=>db.prepare("DELETE FROM pl_config WHERE k='release_pending13' AND v=?").bind(row.v).run();
+  if(task.until<now){
+    await db.prepare("INSERT OR REPLACE INTO pl_config(k,v) VALUES(?,?)").bind('release_expired14:'+task.code,JSON.stringify({at:now})).run();
+    return clear();
+  }
+  if(task.next>now)return;
+  const res=await asset283(env,'ota-version.json',0);
+  if(!res.ok)return;
+  const live=await res.json();
+  if(live.channel!=='live'||!task.beta||live.approvedBeta!==task.beta||live.versionCode!==task.code||
+     !Number.isSafeInteger(task.code)||task.code<1||live.apkSha256!==task.hash||
+     !/^[a-f0-9]{64}$/.test(task.hash)||!/^\d+\.\d+\.\d+$/.test(live.version))return;
+  const key='release_sent13:'+task.code;
+  if(await db.prepare("SELECT v FROM pl_config WHERE k=?").bind(key).first())return clear();
+  const lease=JSON.stringify({...task,error:null,next:now+90000});
+  const claim=await db.prepare("UPDATE pl_config SET v=? WHERE k='release_pending13' AND v=?").bind(lease,row.v).run();
+  if(claim.meta?.changes!==1)return;
+  let reason='Firebase credentials';
+  try{
+  const auth=await getFcmAccessTokenEdge(env);
+  if(!auth?.accessToken)throw Error();
+  reason='Network';
+  const ack=await fetch('https://fcm.googleapis.com/v1/projects/'+encodeURIComponent(auth.projectId)+'/messages:send',{
+    method:'POST',headers:{Authorization:'Bearer '+auth.accessToken,'Content-Type':'application/json'},
+    body:JSON.stringify({message:{topic:'pl_customer_release',android:{priority:'HIGH',ttl:'86400s',collapse_key:'pl_release'},
+      data:{type:'PL_RELEASE',code:String(task.code),version:live.version}}})
+  });
+  reason='FCM '+ack.status;
+  if(!ack.ok||!(await ack.json()).name)throw Error();
+  }catch(_){
+    const failed=JSON.stringify({...task,next:Date.now()+90000,error:reason});
+    await db.prepare("UPDATE pl_config SET v=? WHERE k='release_pending13' AND v=?").bind(failed,lease).run();
+    return;
+  }
+
+  await db.prepare('INSERT OR REPLACE INTO pl_config(k,v) VALUES(?,?)').bind(key,JSON.stringify({at:now})).run();
+  await db.prepare("DELETE FROM pl_config WHERE k='release_pending13' AND v=?").bind(lease).run();
+}
 async function asset283(env,path,seconds){
  const repo=String(env.OTA_GITHUB_REPO||'sh491333-arch/pocketleads-ota');
  const branch=String(env.OTA_GITHUB_BRANCH||'main');
@@ -6219,11 +6313,12 @@ const main281={
         if (action === "otaversion") {
           const nowMs = Date.now();
           const chCache = edgeOtaMetaCacheByChannel[channel] || { data: null, expiresAt: 0 };
-          if (chCache.data && chCache.expiresAt > nowMs) {
+          const refresh=channel==='live'&&reqUrl.searchParams.get('refresh')==='1';
+          if (!refresh && chCache.data && chCache.expiresAt > nowMs) {
             return jsonResponse(chCache.data);
           }
           try {
-            const ghRes = await asset283(env,metaFile,60);
+            const ghRes = await asset283(env,metaFile,refresh?0:60);
             if (ghRes.ok) {
               const meta = await ghRes.json();
               if(meta.channel!==channel)throw Error('Wrong release channel');
@@ -6241,6 +6336,7 @@ const main281={
               return jsonResponse(meta);
             }
           } catch (_) {}
+          if(refresh)return jsonResponse({status:'error',message:'Live refresh unavailable'},503);
           // Graceful PL_KV fallback if GitHub Raw is temporarily unreachable
           const kvMeta = (env && env.PL_KV) ? await kvGetJson(env, "ota_meta_" + channel + "_v1") : null;
           if (kvMeta) return jsonResponse(liveMeta283(kvMeta));
@@ -6306,7 +6402,7 @@ const main281={
         const deviceModel = cleanStr(params.deviceModel, 48) || prev.deviceModel || "";
         const errMsg = cleanStr(params.error, 120);
 
-        const nextRec = Object.assign({}, prev, {
+        const nextRec = Object.assign({}, {
           phone10: tPhone,
           deviceId: tDevId,
           deviceModel,
@@ -6318,6 +6414,10 @@ const main281={
           lastEventAt: nowMs,
           lastSeenAt: nowMs
         });
+        if(targetBuildId.startsWith("live|")&&targetVersion){
+          nextRec.receivedBuildId=targetBuildId;
+          nextRec.receivedAt=nowMs;
+        }
         if (evName === "popup_shown") {
           nextRec.popupSeenAt = nowMs;
           nextRec.popupSeenVersion = targetVersion || otaVersion;
@@ -6340,7 +6440,8 @@ const main281={
 
         if (env && (env.DB || env.PL_D1)) {
           try {
-            await (env.DB || env.PL_D1).prepare("INSERT OR REPLACE INTO pl_config (k, v) VALUES (?, ?)").bind(cfgKey, JSON.stringify(nextRec)).run();
+            // Merge event-specific fields atomically so a heartbeat cannot erase a simultaneous popup report.
+            await (env.DB || env.PL_D1).prepare("INSERT INTO pl_config(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=json_patch(pl_config.v,excluded.v) WHERE coalesce(json_extract(pl_config.v,'$.apkCode'),0)<=json_extract(excluded.v,'$.apkCode')").bind(cfgKey,JSON.stringify(nextRec)).run();
           } catch (_) {return jsonResponse({status:"error",recorded:false},503);}
         }
         return jsonResponse({ status: "ok", recorded: true, event: evName }, 200);
@@ -6677,6 +6778,12 @@ const main281={
         }
         if (action === "superadmincheckpromotestatus") {
           const stRes = await checkPromoteStatusEdge(env,params.promotionId);
+          if(stRes.conclusion==='success'||stRes.published){
+            ctx.waitUntil(notifyRelease13(env).catch(()=>{}));
+            const active=await (env.DB||env.PL_D1)?.prepare("SELECT v FROM pl_config WHERE k='release_active14'").first();
+            const current=JSON.parse(active?.v||'{}');
+            if(current.id===params.promotionId)stRes.pushStatus=await releaseStatus14(env,current.code);
+          }
           return jsonResponse(stRes, stRes.ok ? 200 : 502);
         }
         // v10.26.10: Master Owner (owner) ONLY — Grant/Revoke Co-Admin Role for PocketLeads Admin APK
@@ -6753,10 +6860,10 @@ const main281={
             return 0;
           };
           // 1. Resolve current live target release metadata
-          let liveMeta = (edgeOtaMetaCacheByChannel.live?.expiresAt>Date.now() && edgeOtaMetaCacheByChannel.live.data) || null;
+          let liveMeta = null;
           if (!liveMeta) {
             try {
-              const r = await asset283(env, "ota-version.json", 30);
+              const r = await asset283(env, "ota-version.json", 0);
               if (r && r.ok) liveMeta = await r.json();
             } catch (_) {}
           }
@@ -6795,6 +6902,7 @@ const main281={
 
           let onLatestCount = 0;
           let outdatedCount = 0;
+          let receivedCount = 0;
           let popupSeenCount = 0;
           let popupDismissedCount = 0;
           let updatedPopupCount = 0;
@@ -6806,23 +6914,18 @@ const main281={
             const acc = nameMap[p10] || {};
             const effVer = String(u.otaVersion || u.apkVersion || "").trim().replace(/^v/i, "");
             const effClean = effVer.replace(/-.*$/, "");
-            let isLatest = false;
-            if (!latestVersion) {
-              isLatest = false;
-            } else {
-              const c = cmpSemverOta(effClean, latestVersion);
-              if (c > 0) isLatest = true;
-              else if (c === 0) {
-                // If same semver, consider latest unless an older installedBuildId is explicitly recorded against a newer latestBuildId
-                const ib = u.apkVersion===latestVersion ? '' : String(u.installedBuildId || "");
-                isLatest = (!latestBuildId || !ib || ib.endsWith("|" + latestBuildId) || ib === latestBuildId);
-              }
-            }
-            const sawLatestPopup = !!(u.popupSeenAt && (!latestVersion || cmpSemverOta(u.popupSeenVersion || "", latestVersion) >= 0));
-            const dismissedLatest = !!(u.dismissedAt && (!latestVersion || cmpSemverOta(u.dismissedVersion || "", latestVersion) >= 0) && !isLatest);
-            const updatedLatest = !!(u.updatedAt && (!latestVersion || cmpSemverOta(u.updatedVersion || "", latestVersion) >= 0));
+            const liveBid="live|"+latestVersion+"|"+latestBuildId;
+            const isLatest = Number(liveMeta.versionCode)>0 && Number(u.apkCode)>0
+              ? Number(u.apkCode)===Number(liveMeta.versionCode) && u.apkVersion===latestVersion
+              : cmpSemverOta(u.apkVersion||"",latestVersion)===0;
+            const sawLatestPopup=!!u.popupSeenAt && u.popupSeenVersion===latestVersion &&
+              (!u.popupSeenBuildId||u.popupSeenBuildId===liveBid||u.popupSeenBuildId===latestBuildId);
+            const dismissedLatest=!!u.dismissedAt&&u.dismissedVersion===latestVersion&&!isLatest;
+            const updatedLatest=!!u.updatedAt&&isLatest&&u.updatedVersion===latestVersion;
+            const receivedLatest=u.receivedBuildId===liveBid||sawLatestPopup||updatedLatest;
+            if(receivedLatest)receivedCount++;
             const updatedMode = updatedLatest ? (u.updatedMode === "silent" ? "silent" : "popup") : "";
-            const hasActiveFailure = !!(u.failedAt && (!u.updatedAt || u.failedAt > u.updatedAt) && !isLatest);
+            const hasActiveFailure = !!(u.failedVersion===latestVersion && u.failedAt && (!u.updatedAt || u.failedAt > u.updatedAt) && !isLatest);
 
             if (isLatest) onLatestCount++; else outdatedCount++;
             if (sawLatestPopup) popupSeenCount++;
@@ -6838,7 +6941,7 @@ const main281={
               deviceModel: String(u.deviceModel || "Android Device"),
               apkVersion: String(u.apkVersion || ""),
               currentVersion: effVer || String(u.apkVersion || "?"),
-              isLatest,
+              isLatest, receivedLatest,
               lastEvent: String(u.lastEvent || "heartbeat"),
               sawLatestPopup,
               popupSeenAt: Number(u.popupSeenAt || 0),
@@ -6855,12 +6958,13 @@ const main281={
           return jsonResponse({
             status: "ok",
             latest: {
+              pushStatus: await releaseStatus14(env,liveMeta.versionCode),
               version: latestVersion || "Unknown",
               buildId: latestBuildId || "",
               updateMode: savedMode === "silent" ? "silent" : "popup"
             },
             summary: {
-              totalTracked: users.length,
+              receivedCount, totalTracked: users.length,
               totalAccounts,
               onLatestCount,
               outdatedCount,
@@ -7688,12 +7792,17 @@ async function handleDirectAppDownloadEdge(request, env, reqUrl) {
   const filename="PocketLeads-PRO.apk",mime="application/vnd.android.package-archive";
   let resp,live;
   try{
-    const m=await asset283(env,'ota-version.json',30);
+    const m=await asset283(env,'ota-version.json',reqUrl.searchParams.has('v')?0:30);
     if(!m.ok)throw Error();
     live=await m.json();
     if(live.channel!=='live')throw Error();
   }catch(_){return new Response('Live release unavailable. Retry shortly.',{status:503});}
   const hash=String(live.apkSha256||'');
+  const requested=reqUrl.searchParams.get('v'),digest=reqUrl.searchParams.get('sha256');
+  if((requested!==null&&requested!==String(live.versionCode))||(digest!==null&&digest!==hash)){
+    edgeOtaMetaCacheByChannel.live={data:null,expiresAt:0};
+    return new Response('Release changed. Refresh and confirm the current version.',{status:409,headers:{'Cache-Control':'no-store'}});
+  }
   const cacheKey=new Request(reqUrl.origin+'/download/apk?release='+encodeURIComponent(hash||live.buildId),{method:'GET'});
   const cached=await cache.match(cacheKey).catch(()=>null);
   if(cached)return cached;
