@@ -19,7 +19,7 @@ function compile(name,raw){
  }
  if(name==='chrome-ota-v8-runtime.js')s=s.replace('const isDirectNativeCandidate =','if(rawUrl.includes("/exec?action=postcodes&"))return origFetch(input,init); const isDirectNativeCandidate =').replace(/const DEFAULT_MANIFEST = .*;/,'const DEFAULT_MANIFEST = '+JSON.stringify({version,name:"PocketLeads"})+';');
  s=safe(s);
- let out=es.transformSync(s,{minifySyntax:false,minifyWhitespace:false,minifyIdentifiers:false,drop:['console','debugger'],target:'es2021',legalComments:'none',sourcefile:name}).code;
+ let out=es.transformSync(s,{minifySyntax:true,minifyWhitespace:true,minifyIdentifiers:true,drop:['console','debugger'],target:'es2021',legalComments:'none',sourcefile:name}).code;
  new vm.Script(out,{filename:name});cache.set(name,out);return out;
 }
 const scripts=/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;

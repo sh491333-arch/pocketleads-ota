@@ -1,4 +1,4 @@
-/** PocketLeads PRO v10.28.14. Setup, migration and test scope are in START-HERE.md.
+/** PocketLeads PRO v10.28.15. Setup, migration and test scope are in START-HERE.md.
  * Capacity is a target. Measured live concurrency depends on upstream providers and quotas.
  */
 
@@ -508,6 +508,7 @@ async function dispatchFcmPushEdge(env, pushItem) {
     const imgUrl = String(pushItem.imageUrl || "").startsWith("http") ? String(pushItem.imageUrl) : "";
     const pushIdStr = String(pushItem.id || ("push_" + Date.now())).slice(0, 64);
     const dataPayload = {
+      publishedMs: String(pushTime15(pushItem)||Date.now()),
       pushId: pushIdStr,
       title: String(pushItem.title || "PocketLeads PRO").slice(0, 120),
       message: String(pushItem.message || "").slice(0, 400),
@@ -861,7 +862,7 @@ function buildEdgeHealthStatus(env) {
   if (!bindings.SUPER_ADMIN_PHONE_ENV) warnings.push("SUPER_ADMIN_PHONE secret not set (owner login disabled).");
   return {
     status: warnings.length === 0 ? "healthy" : "degraded",
-    version: "10.28.14",
+    version: "10.28.15",
     bindings,
     warnings,
     timestamp: new Date().toISOString()
@@ -2423,7 +2424,7 @@ async function getDeviceLockRecordEdge(env, phone10) {
   return normalized;
 }
 
-async function registerStrictDeviceSessionEdge(env, phone10, deviceId, deviceType, deviceLabel) {
+async function registerStrictDeviceSessionEdge(env, phone10, deviceId, deviceType, deviceLabel, flavor) {
   const clean = normalizeIndianPhone10Edge(phone10);
   if (!clean || !deviceId) return { ok: true, sessionToken: "" };
   const banned = await getBannedRegistryEdge(env);
@@ -2460,6 +2461,14 @@ async function registerStrictDeviceSessionEdge(env, phone10, deviceId, deviceTyp
     sessionToken: sessTok,
     at: new Date().toISOString()
   };
+  // One hardware slot. Edition is only a token namespace, never authorization.
+  if(dType==='mobile' && ['admin','customer'].includes(flavor)){
+    nextEntry.edition=flavor;
+    const prev=arr.find(x=>x?.deviceId===deviceId);
+    const other=flavor==='admin'?'customer':'admin';
+    if(prev?.edition===other)nextEntry.sibling={edition:other,sessionToken:prev.sessionToken,at:prev.at};
+    else if(prev?.sibling?.edition===other)nextEntry.sibling=prev.sibling;
+  }
   let nextArr = arr.filter(x => x && x.deviceId !== deviceId);
   nextArr.unshift(nextEntry);
   if (nextArr.length > maxSlots) nextArr = nextArr.slice(0, maxSlots);
@@ -2496,7 +2505,7 @@ async function verifyStrictSessionEdge(env, phone10, deviceId, sessionToken) {
   if (!sessionToken) {
     return { ok: false, reason: "session_token_required", message: "Active session token required. Please login again." };
   }
-  const matched = all.some(x => x && x.sessionToken === sessionToken);
+  const matched = boundSession(rec,deviceId,sessionToken);
   if (!matched) {
     return { ok: false, reason: "session_kicked", message: "Logged in on another device or reset by Admin. Please login again." };
   }
@@ -2717,8 +2726,8 @@ const CORS_HEADERS = {
 function jsonResponse(obj, status = 200) {
   const payload = Object.assign({}, obj || {}, {
     backend: "PocketLeadsBackend",
-    version: obj?.version || "10.28.14",
-    workerVersion:"10.28.14",
+    version: obj?.version || "10.28.15",
+    workerVersion:"10.28.15",
     edgeAccelerated: true
   });
   return new Response(JSON.stringify(payload), {
@@ -3989,10 +3998,18 @@ function setWallet(out,a){
   }
   return out;
 }
-function boundSession(lock,device,token){
+function sessionEntry15(lock,device,token){
   const id=String(device||'').trim(), session=String(token||'').trim();
   if(!id||!session)return false;
-  return [...(lock?.mobile||[]),...(lock?.pc||[])].some(d=>d && d.deviceId===id && d.sessionToken===session);
+  for(const d of [...(lock?.mobile||[]),...(lock?.pc||[])]){
+    if(d?.deviceId!==id)continue;
+    if(d.sessionToken===session)return d;
+    if(d.sibling?.sessionToken===session)return d.sibling;
+  }
+  return null;
+}
+function boundSession(lock,device,token){
+  return !!sessionEntry15(lock,device,token);
 }
 async function scaleGuard(env,k,dev,token,settling=false){
   const a=await wallet(env,k);
@@ -4005,6 +4022,19 @@ async function scaleGuard(env,k,dev,token,settling=false){
   return a;
 }
 // A hold does not alter the balance. The two settlement writes run in one D1 transaction.
+function pushTime15(item){
+  const raw=item.scheduledAt||item.createdAt;
+  return Number.isFinite(Date.parse(raw))?Date.parse(raw):0;
+}
+async function expireReceipts15(db,now){
+  const cutoff=now-365*86400000;
+  const due='SELECT id FROM pl_receipts WHERE settled<? ORDER BY settled,id LIMIT 500';
+  const res=await db.batch([
+    stmt(db,'INSERT INTO pl_retired_ids(id) '+due,cutoff),
+    stmt(db,'DELETE FROM pl_receipts WHERE id IN ('+due+')',cutoff)
+  ]);
+  return res[1].meta.changes;
+}
 async function archiveSettled(db,now){
   // Identical ordered selections inside one atomic batch. A receipt conflict rolls back both statements.
   const due=' FROM pl_events WHERE settled IS NOT NULL AND settled<? ORDER BY settled,id LIMIT 500';
@@ -4198,7 +4228,7 @@ async function migratePushDevices(env){
 // Easy Setup is disabled in manual uploads. CI injects a short-lived digest, never a CF API credential.
 const setupProof='__PL_INSTALL_DIGEST__';
 const setupUntil=Number('__PL_INSTALL_UNTIL__');
-const setupDDL=["CREATE TABLE IF NOT EXISTS users (\n  phone10 TEXT PRIMARY KEY,\n  name TEXT DEFAULT '',\n  email TEXT DEFAULT '',\n  role TEXT DEFAULT 'user',\n  status TEXT DEFAULT 'active',\n  credits INTEGER DEFAULT 0,\n  unlimited INTEGER DEFAULT 0,\n  expires_at TEXT DEFAULT '',\n  api_mode TEXT DEFAULT 'central',\n  partner_phone TEXT DEFAULT '',\n  updated_at TEXT DEFAULT CURRENT_TIMESTAMP\n)", "CREATE TABLE IF NOT EXISTS credit_ledger (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  phone10 TEXT NOT NULL,\n  delta INTEGER NOT NULL,\n  reason TEXT DEFAULT '',\n  ref_id TEXT DEFAULT '',\n  created_at TEXT DEFAULT CURRENT_TIMESTAMP\n)", "CREATE INDEX IF NOT EXISTS idx_credit_ledger_phone ON credit_ledger(phone10, created_at)", "CREATE TABLE IF NOT EXISTS partner_slots (\n  partner_phone TEXT PRIMARY KEY,\n  partner_name TEXT DEFAULT '',\n  slots_available INTEGER DEFAULT 0,\n  slots_sold INTEGER DEFAULT 0,\n  updated_at TEXT DEFAULT CURRENT_TIMESTAMP\n)", "CREATE TABLE IF NOT EXISTS pending_manual_fulfillment (\n  payment_id TEXT PRIMARY KEY,\n  amount_paise INTEGER NOT NULL,\n  buyer_phone TEXT DEFAULT '',\n  buyer_email TEXT DEFAULT '',\n  reason TEXT NOT NULL,\n  notes_json TEXT DEFAULT '{}',\n  resolved INTEGER DEFAULT 0,\n  created_at TEXT DEFAULT CURRENT_TIMESTAMP\n)", "CREATE TABLE IF NOT EXISTS pl_accounts(\n k TEXT PRIMARY KEY, phone TEXT NOT NULL, enabled INTEGER NOT NULL, unlimited INTEGER NOT NULL,\n balance INTEGER NOT NULL CHECK(balance>=0), spent INTEGER NOT NULL DEFAULT 0, applied INTEGER NOT NULL DEFAULT 0,\n stamp INTEGER NOT NULL, profile TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 0, next_sync INTEGER NOT NULL DEFAULT 0)", "CREATE INDEX IF NOT EXISTS pl_due ON pl_accounts(dirty,next_sync)", "CREATE TABLE IF NOT EXISTS pl_events(\n id TEXT PRIMARY KEY,k TEXT NOT NULL,device TEXT NOT NULL,qty INTEGER NOT NULL,\n until_ms INTEGER NOT NULL,created INTEGER NOT NULL,settled INTEGER,saved INTEGER,debit INTEGER,\n CHECK(qty BETWEEN 0 AND 50000),CHECK(debit BETWEEN 0 AND saved),CHECK(saved BETWEEN 0 AND qty))", "CREATE INDEX IF NOT EXISTS pl_window ON pl_events(k,until_ms)", "CREATE TABLE IF NOT EXISTS pl_api_cache(id TEXT PRIMARY KEY,expires INTEGER NOT NULL,payload TEXT NOT NULL) WITHOUT ROWID", "CREATE INDEX IF NOT EXISTS pl_api_expiry ON pl_api_cache(expires)", "CREATE TABLE IF NOT EXISTS pl_devices(k TEXT PRIMARY KEY,rev INTEGER NOT NULL,doc TEXT NOT NULL)", "CREATE TABLE IF NOT EXISTS pl_push(id TEXT,kind TEXT,device TEXT,ts INTEGER NOT NULL,PRIMARY KEY(id,kind,device)) WITHOUT ROWID", "CREATE TABLE IF NOT EXISTS pl_config(k TEXT PRIMARY KEY,v TEXT NOT NULL)", "CREATE TABLE IF NOT EXISTS pl_usage(day TEXT,kind TEXT,n INTEGER NOT NULL,PRIMARY KEY(day,kind)) WITHOUT ROWID", "CREATE TABLE IF NOT EXISTS pl_partners(phone TEXT PRIMARY KEY,parent TEXT,slots INTEGER,sold INTEGER,creator TEXT,stamp INTEGER)", "CREATE TABLE IF NOT EXISTS pl_push_devices(id TEXT PRIMARY KEY,doc TEXT NOT NULL)", "CREATE INDEX IF NOT EXISTS pl_by_date ON pl_events(created)", "CREATE INDEX IF NOT EXISTS pl_phone ON pl_accounts(phone)", "CREATE TABLE IF NOT EXISTS pl_slots(id TEXT PRIMARY KEY,until_ms INTEGER NOT NULL)", "CREATE TABLE IF NOT EXISTS pl_receipts(\n id TEXT PRIMARY KEY,k TEXT NOT NULL,device TEXT NOT NULL,qty INTEGER NOT NULL,\n created INTEGER NOT NULL,settled INTEGER NOT NULL,saved INTEGER NOT NULL,debit INTEGER NOT NULL\n) WITHOUT ROWID", "CREATE INDEX IF NOT EXISTS pl_settled_date ON pl_events(settled,id) WHERE settled IS NOT NULL", "CREATE TABLE IF NOT EXISTS pl_schedule(singleton INTEGER PRIMARY KEY, rev INTEGER NOT NULL,checked INTEGER NOT NULL,items TEXT NOT NULL)", "CREATE TABLE IF NOT EXISTS pl_dispatch(id TEXT PRIMARY KEY, claimed INTEGER NOT NULL,state TEXT NOT NULL) WITHOUT ROWID", "CREATE INDEX IF NOT EXISTS pl_dispatch_date ON pl_dispatch(claimed)", "CREATE TRIGGER IF NOT EXISTS pl_receipt_guard BEFORE INSERT ON pl_events\nWHEN EXISTS(SELECT 1 FROM pl_receipts WHERE id=NEW.id)\nBEGIN\n SELECT RAISE(IGNORE);\nEND", "CREATE TRIGGER IF NOT EXISTS pl_on_settle AFTER UPDATE OF settled ON pl_events\nWHEN OLD.settled IS NULL AND NEW.settled IS NOT NULL\nBEGIN\n UPDATE pl_accounts SET balance=balance-NEW.debit,spent=spent+NEW.debit,dirty=1 WHERE k=NEW.k;\nEND"];
+const setupDDL=["CREATE TABLE IF NOT EXISTS users (\n  phone10 TEXT PRIMARY KEY,\n  name TEXT DEFAULT '',\n  email TEXT DEFAULT '',\n  role TEXT DEFAULT 'user',\n  status TEXT DEFAULT 'active',\n  credits INTEGER DEFAULT 0,\n  unlimited INTEGER DEFAULT 0,\n  expires_at TEXT DEFAULT '',\n  api_mode TEXT DEFAULT 'central',\n  partner_phone TEXT DEFAULT '',\n  updated_at TEXT DEFAULT CURRENT_TIMESTAMP\n)","CREATE TABLE IF NOT EXISTS credit_ledger (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  phone10 TEXT NOT NULL,\n  delta INTEGER NOT NULL,\n  reason TEXT DEFAULT '',\n  ref_id TEXT DEFAULT '',\n  created_at TEXT DEFAULT CURRENT_TIMESTAMP\n)","CREATE INDEX IF NOT EXISTS idx_credit_ledger_phone ON credit_ledger(phone10, created_at)","CREATE TABLE IF NOT EXISTS partner_slots (\n  partner_phone TEXT PRIMARY KEY,\n  partner_name TEXT DEFAULT '',\n  slots_available INTEGER DEFAULT 0,\n  slots_sold INTEGER DEFAULT 0,\n  updated_at TEXT DEFAULT CURRENT_TIMESTAMP\n)","CREATE TABLE IF NOT EXISTS pending_manual_fulfillment (\n  payment_id TEXT PRIMARY KEY,\n  amount_paise INTEGER NOT NULL,\n  buyer_phone TEXT DEFAULT '',\n  buyer_email TEXT DEFAULT '',\n  reason TEXT NOT NULL,\n  notes_json TEXT DEFAULT '{}',\n  resolved INTEGER DEFAULT 0,\n  created_at TEXT DEFAULT CURRENT_TIMESTAMP\n)","CREATE TABLE IF NOT EXISTS pl_accounts(\n k TEXT PRIMARY KEY, phone TEXT NOT NULL, enabled INTEGER NOT NULL, unlimited INTEGER NOT NULL,\n balance INTEGER NOT NULL CHECK(balance>=0), spent INTEGER NOT NULL DEFAULT 0, applied INTEGER NOT NULL DEFAULT 0,\n stamp INTEGER NOT NULL, profile TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 0, next_sync INTEGER NOT NULL DEFAULT 0)","CREATE INDEX IF NOT EXISTS pl_due ON pl_accounts(dirty,next_sync)","CREATE TABLE IF NOT EXISTS pl_events(\n id TEXT PRIMARY KEY,k TEXT NOT NULL,device TEXT NOT NULL,qty INTEGER NOT NULL,\n until_ms INTEGER NOT NULL,created INTEGER NOT NULL,settled INTEGER,saved INTEGER,debit INTEGER,\n CHECK(qty BETWEEN 0 AND 50000),CHECK(debit BETWEEN 0 AND saved),CHECK(saved BETWEEN 0 AND qty))","CREATE INDEX IF NOT EXISTS pl_window ON pl_events(k,until_ms)","CREATE TABLE IF NOT EXISTS pl_api_cache(id TEXT PRIMARY KEY,expires INTEGER NOT NULL,payload TEXT NOT NULL) WITHOUT ROWID","CREATE INDEX IF NOT EXISTS pl_api_expiry ON pl_api_cache(expires)","CREATE TABLE IF NOT EXISTS pl_devices(k TEXT PRIMARY KEY,rev INTEGER NOT NULL,doc TEXT NOT NULL)","CREATE TABLE IF NOT EXISTS pl_push(id TEXT,kind TEXT,device TEXT,ts INTEGER NOT NULL,PRIMARY KEY(id,kind,device)) WITHOUT ROWID","CREATE TABLE IF NOT EXISTS pl_config(k TEXT PRIMARY KEY,v TEXT NOT NULL)","CREATE TABLE IF NOT EXISTS pl_usage(day TEXT,kind TEXT,n INTEGER NOT NULL,PRIMARY KEY(day,kind)) WITHOUT ROWID","CREATE TABLE IF NOT EXISTS pl_partners(phone TEXT PRIMARY KEY,parent TEXT,slots INTEGER,sold INTEGER,creator TEXT,stamp INTEGER)","CREATE TABLE IF NOT EXISTS pl_push_devices(id TEXT PRIMARY KEY,doc TEXT NOT NULL)","CREATE INDEX IF NOT EXISTS pl_by_date ON pl_events(created)","CREATE INDEX IF NOT EXISTS pl_phone ON pl_accounts(phone)","CREATE TABLE IF NOT EXISTS pl_slots(id TEXT PRIMARY KEY,until_ms INTEGER NOT NULL)","CREATE TABLE IF NOT EXISTS pl_receipts(\n id TEXT PRIMARY KEY,k TEXT NOT NULL,device TEXT NOT NULL,qty INTEGER NOT NULL,\n created INTEGER NOT NULL,settled INTEGER NOT NULL,saved INTEGER NOT NULL,debit INTEGER NOT NULL\n) WITHOUT ROWID","CREATE INDEX IF NOT EXISTS pl_settled_date ON pl_events(settled,id) WHERE settled IS NOT NULL","CREATE TABLE IF NOT EXISTS pl_schedule(singleton INTEGER PRIMARY KEY, rev INTEGER NOT NULL,checked INTEGER NOT NULL,items TEXT NOT NULL)","CREATE TABLE IF NOT EXISTS pl_dispatch(id TEXT PRIMARY KEY, claimed INTEGER NOT NULL,state TEXT NOT NULL) WITHOUT ROWID","CREATE INDEX IF NOT EXISTS pl_dispatch_date ON pl_dispatch(claimed)","CREATE TRIGGER IF NOT EXISTS pl_receipt_guard BEFORE INSERT ON pl_events\nWHEN EXISTS(SELECT 1 FROM pl_receipts WHERE id=NEW.id)\nBEGIN\n SELECT RAISE(IGNORE);\nEND","CREATE TRIGGER IF NOT EXISTS pl_on_settle AFTER UPDATE OF settled ON pl_events\nWHEN OLD.settled IS NULL AND NEW.settled IS NOT NULL\nBEGIN\n UPDATE pl_accounts SET balance=balance-NEW.debit,spent=spent+NEW.debit,dirty=1 WHERE k=NEW.k;\nEND","CREATE TABLE IF NOT EXISTS pl_retired_ids(id TEXT PRIMARY KEY) WITHOUT ROWID;","CREATE INDEX IF NOT EXISTS pl_receipt_age ON pl_receipts(settled,id);","CREATE TRIGGER IF NOT EXISTS pl_retired_guard BEFORE INSERT ON pl_events WHEN EXISTS(SELECT 1 FROM pl_retired_ids WHERE id=NEW.id) BEGIN SELECT RAISE(IGNORE); END;"];
 async function easyRequest(request,env,gasUrl,edgeSecret){
   if(request.method!=='POST'||!(Date.now()<setupUntil))return jsonResponse({status:'denied'},403);
   const token=request.headers.get('X-PL-Install')||'';
@@ -4319,7 +4349,7 @@ async function minuteTick(db){
   catch(e){if(/no such table: (main\.)?pl_config\b/i.test(String(e)))return 0;throw e;}
 }
 async function ensureCommercialSchema(db){
-  const version='10.28.3';
+  const version='10.28.15';
   const current=await db.prepare("SELECT v FROM pl_config WHERE k='commercial_schema'").first();
   if(current?.v===version)return;
   const old=await db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='pl_open'").first();
@@ -4339,7 +4369,7 @@ async function commercialAdmin(env,action,p,gasUrl,edgeSecret){
       const sample=scaleOn(env)?await scalePolicy(env):null;
       return jsonResponse({status:'ok',bound:!!db,active:state.active,paused:state.paused,cron:ready,
         lastCron:tick,verifiedAt:state.verifiedAt||0,accounts:state.accounts??null,locked:state.until>now,
-        measured:sample?{reads:sample.totals.observed_reads||0,writes:sample.totals.observed_writes||0,calls:sample.totals.observed_calls||0,plan:sample.plan}:null,estimate:sample?.estimated??null,budget:sample?.budget??null,schemaVersion:'10.28.3',version:'10.28.14'});
+        measured:sample?{reads:sample.totals.observed_reads||0,writes:sample.totals.observed_writes||0,calls:sample.totals.observed_calls||0,plan:sample.plan}:null,estimate:sample?.estimated??null,budget:sample?.budget??null,schemaVersion:'10.28.3',version:'10.28.15'});
     }
     if(!db)return fail('CONNECT_DB');
     if(!env.PL_KV||!edgeSecret||edgeSecret.length<8)return fail('CHECK_EXISTING_BINDINGS');
@@ -5434,7 +5464,7 @@ const main281={
               phone10,
               deviceId,
               String(params.deviceType || (String(params.appFlavor || "") ? "mobile" : "pc")),
-              String(params.deviceLabel || "")
+              String(params.deviceLabel || ""),params.appFlavor
             );
             if (!devReg.ok) {
               return jsonResponse({ status: "denied", reason: devReg.reason, message: devReg.message }, 403);
@@ -5473,7 +5503,7 @@ const main281={
             phone10,
             deviceId,
             String(params.deviceType || (String(params.appFlavor || "") ? "mobile" : "pc")),
-            String(params.deviceLabel || "")
+            String(params.deviceLabel || ""),params.appFlavor
           );
           if (!devReg2.ok) {
             return jsonResponse({ status: "denied", reason: devReg2.reason, message: devReg2.message }, 403);
@@ -6517,7 +6547,15 @@ const main281={
         const devId = String(params.deviceId || deviceId || "").trim();
         if (env && env.PL_KV && devId) {
           const map = await scaleDevices(env);
-          const prevDev = map[devId] || null;
+          let edition=params.appFlavor;
+          const bindingToken=String(params.sessionToken || request.headers.get('X-Session-Token') || '').trim();
+          const bindingPhone=normalizeIndianPhone10Edge(params.phone||normKey||'');
+          if(bindingPhone&&bindingToken){
+            const binding=sessionEntry15(await getDeviceLockRecordEdge(env,bindingPhone),devId,bindingToken);
+            edition=binding?.edition||edition;
+          }
+          const pushKey=edition==='admin'?devId+':admin':devId;
+          const prevDev = map[pushKey] || null;
           let changed = true;
           if (action === "unregisterpushdevice") {
             if (!prevDev || !prevDev.phone10) {
@@ -6532,12 +6570,12 @@ const main281={
               }
               if (!urOk) {
                 const sc = await verifyStrictSessionEdge(env, prevDev.phone10, devId, urSess);
-                if (sc && sc.ok) urOk = true;
+                if (sc?.ok && boundSession(await getDeviceLockRecordEdge(env,prevDev.phone10),devId,urSess)) urOk=true;
               }
               if (!urOk) {
                 return jsonResponse({ status: "unauthorized", registered: false, message: "Session verification required to unregister device." }, 401);
               }
-              delete map[devId];
+              delete map[pushKey];
             }
           } else {
             let nextPhone = normalizeIndianPhone10Edge(params.phone || normKey || "");
@@ -6565,8 +6603,8 @@ const main281={
             if (prevDev && prevDev.phone10 === nextPhone && prevDev.fcmToken === nextToken && prevDev.permStatus === nextPerm && prevDev.appVersion === nextVer) {
               changed = false;
             } else {
-              if(nextToken)for(const [dk,entry] of Object.entries(map)) if(dk!==devId && entry.fcmToken===nextToken)delete map[dk];
-              map[devId] = {
+              if(nextToken)for(const [dk,entry] of Object.entries(map)) if(dk!==pushKey && entry.fcmToken===nextToken)delete map[dk];
+              map[pushKey] = {
                 deviceId: devId,
                 phone10: nextPhone,
                 fcmToken: nextToken,
@@ -6578,7 +6616,7 @@ const main281={
             }
           }
           if (changed && ctx && typeof ctx.waitUntil === "function") {
-            if(isScale)await scaleRegister(env,devId,map[devId]);
+            if(isScale)await scaleRegister(env,pushKey,map[pushKey]);
             else ctx.waitUntil(kvPutJson(env, "push_devices_v1", map, 30 * 86400));
             ctx.waitUntil(gas283(gasUrl, {...params,sessionToken:"",adminToken:"",edgeSecret}, 15000).catch(() => {}));
           }
@@ -6617,16 +6655,20 @@ const main281={
         }
         const reqPhone = normalizeIndianPhone10Edge(params.phone || reqUrl.searchParams.get("phone") || normKey || "");
         let gpPhoneAuthed = false, gpSessionConfirmed=false;
+        let since=Number(params.since||reqUrl.searchParams.get('since'))||0;
         if (reqPhone) {
           const gpSess = String(params.sessionToken || request.headers.get("X-Session-Token") || "").trim();
           const sc = await verifyStrictSessionEdge(env, reqPhone, deviceId, gpSess);
           if(sc?.ok && gpSess && deviceId){
             const lock=await getDeviceLockRecordEdge(env,reqPhone);
-            gpPhoneAuthed=gpSessionConfirmed=boundSession(lock,deviceId,gpSess);
+            const binding=sessionEntry15(lock,deviceId,gpSess);
+            gpPhoneAuthed=gpSessionConfirmed=!!binding;
+            since=Math.max(since,Date.parse(binding?.at)||0);
           }
         }
         const due = rawList.filter(p => {
-          const timeOk = !p.scheduledAt || !Number.isFinite(Date.parse(p.scheduledAt)) || nowMs >= Date.parse(p.scheduledAt);
+          const published=pushTime15(p);
+          const timeOk = published>since && published<=nowMs;
           if (!timeOk) return false;
           const seg = String(p.segment || "all").trim().toLowerCase();
           const hasTargets = Array.isArray(p.targetPhones) && p.targetPhones.length > 0;
@@ -6637,6 +6679,7 @@ const main281={
           return true;
         });
         const safePushes = due.slice(0, 10).map(p => ({
+          publishedMs:pushTime15(p),
           id: p.id,
           title: p.title || "",
           message: p.message || "",
@@ -6909,7 +6952,13 @@ const main281={
           let updatedSilentCount = 0;
           let failedCount = 0;
 
-          const users = telRows.map(u => {
+          const reported=new Set();
+          const users = telRows.filter(u=>{
+            const phone=normalizeIndianPhone10Edge(u.phone10);
+            if(!phone||reported.has(phone)||(totalAccounts&&!nameMap[phone]))return false;
+            reported.add(phone);
+            return true;
+          }).map(u => {
             const p10 = normalizeIndianPhone10Edge(u.phone10 || "");
             const acc = nameMap[p10] || {};
             const effVer = String(u.otaVersion || u.apkVersion || "").trim().replace(/^v/i, "");
@@ -6954,6 +7003,10 @@ const main281={
               lastSeenAt: Number(u.lastSeenAt || 0)
             };
           }).sort((a, b) => (b.lastSeenAt || 0) - (a.lastSeenAt || 0));
+          const totalTracked=users.length;
+          for(const [phone10,account] of Object.entries(nameMap)){
+            if(!reported.has(phone10))users.push({phone10,name:account.name,role:account.role,pending:true,lastSeenAt:0});
+          }
 
           return jsonResponse({
             status: "ok",
@@ -6964,7 +7017,7 @@ const main281={
               updateMode: savedMode === "silent" ? "silent" : "popup"
             },
             summary: {
-              receivedCount, totalTracked: users.length,
+              receivedCount, totalTracked, pendingCount:users.length-totalTracked,
               totalAccounts,
               onLatestCount,
               outdatedCount,
@@ -7528,6 +7581,7 @@ const main281={
           await stmt(env.DB,"DELETE FROM pl_config WHERE k LIKE 'guard:%' AND CAST(substr(k,7,10) AS INTEGER)<?",Math.floor(nowMs/1000)).run();
           await stmt(env.DB,"DELETE FROM pl_events WHERE id LIKE 'probe:%' AND until_ms<?",nowMs).run();
           for(let i=0;i<loops;i++)if(await archiveSettled(env.DB,nowMs)<500)break;
+          for(let i=0;i<loops;i++)if(await expireReceipts15(env.DB,nowMs)<500)break;
         }catch(_){console.warn('Cleanup pending');}
       }
       if(env.DB && utcMin===7){
@@ -7802,6 +7856,10 @@ async function handleDirectAppDownloadEdge(request, env, reqUrl) {
   if((requested!==null&&requested!==String(live.versionCode))||(digest!==null&&digest!==hash)){
     edgeOtaMetaCacheByChannel.live={data:null,expiresAt:0};
     return new Response('Release changed. Refresh and confirm the current version.',{status:409,headers:{'Cache-Control':'no-store'}});
+  }
+  if(reqUrl.searchParams.get('verifyOnly')==='1'){
+    const ok=requested&&digest&&/^[a-f0-9]{64}$/i.test(hash);
+    return new Response(null,{status:ok?204:409,headers:{'Cache-Control':'no-store'}});
   }
   const cacheKey=new Request(reqUrl.origin+'/download/apk?release='+encodeURIComponent(hash||live.buildId),{method:'GET'});
   const cached=await cache.match(cacheKey).catch(()=>null);
