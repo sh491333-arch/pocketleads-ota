@@ -231,6 +231,7 @@ jobs:
         env:
           PL_PIN_PRIMARY: ${{ secrets.PL_PIN_PRIMARY }}
           PL_PIN_BACKUP: ${{ secrets.PL_PIN_BACKUP }}
+          PL_PIN_EXPIRATION: ${{ vars.PL_PIN_EXPIRATION }}
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
