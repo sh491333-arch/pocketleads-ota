@@ -1,4 +1,4 @@
-/** PocketLeads PRO v10.28.19. Setup, migration and test scope are in START-HERE.md.
+/** PocketLeads PRO v10.28.21. Setup, migration and test scope are in START-HERE.md.
  * Capacity is a target. Measured live concurrency depends on upstream providers and quotas.
  */
 
@@ -865,7 +865,7 @@ function buildEdgeHealthStatus(env) {
   if (!bindings.SUPER_ADMIN_PHONE_ENV) warnings.push("SUPER_ADMIN_PHONE secret not set (owner login disabled).");
   return {
     status: warnings.length === 0 ? "healthy" : "degraded",
-    version: "10.28.19",
+    version: "10.28.21",
     bindings,
     warnings,
     timestamp: new Date().toISOString()
@@ -2261,7 +2261,7 @@ const HIGH_RISK_ADMIN_ACTIONS = new Set(["superadminsetuppause","superadminsetup
   "superadminimpersonate",
   "superadmingrantpartnerslots",
   "superadminupdatecredits",
-  "superadmincreateuser","superadminbandevice","superadminupdateuser",
+  "superadminresendwelcome","superadmincreateuser","superadminbandevice","superadminupdateuser",
   "superadminrevokealltokens",
   "superadminpromotebetatolive"
 ]);
@@ -2962,8 +2962,8 @@ const CORS_HEADERS = {
 function jsonResponse(obj, status = 200) {
   const payload = Object.assign({}, obj || {}, {
     backend: "PocketLeadsBackend",
-    version: obj?.version || "10.28.19",
-    workerVersion:"10.28.19",
+    version: obj?.version || "10.28.21",
+    workerVersion:"10.28.21",
     edgeAccelerated: true
   });
   return new Response(JSON.stringify(payload), {
@@ -4615,7 +4615,7 @@ async function commercialAdmin(env,action,p,gasUrl,edgeSecret){
       const sample=scaleOn(env)?await scalePolicy(env):null;
       return jsonResponse({status:'ok',bound:!!db,active:state.active,paused:state.paused,cron:ready,
         lastCron:tick,verifiedAt:state.verifiedAt||0,accounts:state.accounts??null,locked:state.until>now,
-        measured:sample?{reads:sample.totals.observed_reads||0,writes:sample.totals.observed_writes||0,calls:sample.totals.observed_calls||0,plan:sample.plan}:null,estimate:sample?.estimated??null,budget:sample?.budget??null,schemaVersion:'10.28.3',version:'10.28.19'});
+        measured:sample?{reads:sample.totals.observed_reads||0,writes:sample.totals.observed_writes||0,calls:sample.totals.observed_calls||0,plan:sample.plan}:null,estimate:sample?.estimated??null,budget:sample?.budget??null,schemaVersion:'10.28.3',version:'10.28.21'});
     }
     if(!db)return fail('CONNECT_DB');
     if(!env.PL_KV||!edgeSecret||edgeSecret.length<8)return fail('CHECK_EXISTING_BINDINGS');
@@ -4821,7 +4821,7 @@ async function sendTransactional16(req,env){
   const secret=getConfiguredEdgeSecret(env);
   if(req.method!=='POST'||secret.length<8||!timingSafeEqualEdge(req.headers.get('X-PL-Mail-Auth'),secret))return denied();
   const key=String(env.RESEND_API_KEY||'').trim();
-  if(!key)return jsonResponse({status:'unavailable'},503);
+  if(!key)return jsonResponse({status:'unavailable',reason:'resend_key_missing'},503);
   const invalid=()=>jsonResponse({status:'invalid'},400);
   if(Number(req.headers.get('content-length'))>100000)return invalid();
   let p;
@@ -4835,15 +4835,25 @@ async function sendTransactional16(req,env){
     typeof p.event!=='string'||!/^[-a-z0-9_=]{20,96}$/i.test(p.event))return invalid();
   const body={from:'PocketLeads PRO <'+inbox+'>',reply_to:inbox,to:[to],subject:p.subject,text:p.text};
   if(p.kind==='welcome'&&typeof p.html==='string'&&p.html.length<=60000)body.html=p.html;
-  const ctrl=new AbortController(),timeout=setTimeout(()=>ctrl.abort(),6000);
-  try{
-    const out=await fetch('https://api.resend.com/emails',{method:'POST',redirect:'error',signal:ctrl.signal,
-      headers:{'Content-Type':'application/json',Authorization:'Bearer '+key,'Idempotency-Key':'pl-'+p.kind+'-'+p.event},
-      body:JSON.stringify(body)});
-    if(out.ok&&(await out.json()).id)return jsonResponse({status:'ok',accepted:true});
-    return jsonResponse({status:'error',reason:'mail_not_accepted'},out.status===429?429:502);
-  }catch(_){return jsonResponse({status:'error',reason:'mail_unavailable'},502);}
-  finally{clearTimeout(timeout);}
+  const opts={method:'POST',redirect:'error',
+    headers:{'Content-Type':'application/json',Authorization:'Bearer '+key,'Idempotency-Key':'pl-'+p.kind+'-'+p.event},
+    body:JSON.stringify(body)};
+  for(let n=0;n<2;n++){
+    const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),5000);
+    let delay=500;
+    try{
+      const out=await fetch('https://api.resend.com/emails',{...opts,signal:ctrl.signal});
+      const data=await out.json().catch(()=>({}));
+      if(out.ok&&typeof data?.id==='string'&&data.id)return jsonResponse({status:'ok',accepted:true,id:data.id});
+      const reason=({400:'resend_invalid_request',401:'resend_key_invalid',403:'resend_sender_or_permission',409:'resend_idempotency_conflict',422:'resend_validation',429:'resend_rate_limited'})[out.status]||'resend_http_'+out.status;
+      const retry=out.headers.get('retry-after');
+      if(out.status===429)delay=retry===null?1100:Number(retry)*1000;
+      if(n||!(out.status===429||out.status>=500)||!Number.isFinite(delay)||delay>2000||delay<0)
+        return jsonResponse({status:'error',reason},out.status===429?429:502);
+    }catch(_){if(n)return jsonResponse({status:'error',reason:'resend_unreachable'},502);}
+    finally{clearTimeout(timer);}
+    await new Promise(done=>setTimeout(done,delay));
+  }
 }
 
 const main281={
@@ -7103,6 +7113,17 @@ const main281={
               message: "Master Owner has not granted '" + reqPerm + "' access for your role."
             }, 403);
           }
+        }
+        if(action==='superadminresendwelcome'){
+          if(request.method!=='POST'||!tokVer.isMasterOwner)return jsonResponse({status:'denied',message:'Owner access required.'},403);
+          const phone=String(params.targetPhone||''),rid=String(params.requestId||'');
+          if(!/^[6-9]\d{9}$/.test(phone)||!/^[-a-f0-9]{32,36}$/i.test(rid))return jsonResponse({status:'invalid',message:'Invalid resend request.'},400);
+          if((await getBannedRegistryEdge(env)).phones.includes(phone))return jsonResponse({status:'denied',message:'Account blocked.'},403);
+          const reply=await gas283(gasUrl,{action:'superadminresendwelcome',key:saPhone,adminPhone:saPhone,
+            verifiedActor:tokVer.phone10,targetPhone:phone,requestId:rid},26000);
+          if(reply?.status==='ok'&&typeof reply.emailSent!=='boolean')
+            return jsonResponse({status:'error',message:'Update Apps Script before using Resend.'},409);
+          return jsonResponse(reply||{status:'error',message:'Check Resend before trying again.'});
         }
         if(commercialActions.includes(action)){
           if(!tokVer.isMasterOwner||request.method!=='POST')return jsonResponse({status:'denied'},403);
