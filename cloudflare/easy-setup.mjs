@@ -2,7 +2,7 @@
 import {readFileSync,appendFileSync} from 'node:fs';
 import {createHash,randomBytes} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
-const worker='pocketleads-edge',domain='samimn7890',base='https://'+worker+'.'+domain+'.workers.dev';
+const worker='pocketleads-edge',domain='samimn7890',base='https://api.pocketleadspro.com';
 const dbName='pocketleads-db',cron='* * * * *';
 const script='/workers/scripts/'+worker;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));

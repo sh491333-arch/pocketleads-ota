@@ -1,5 +1,6 @@
 name = "pocketleads-edge"
 main = "cloudflare_worker.js"
+workers_dev = true
 compatibility_date = "2024-12-01"
 
 # 1. Create KV namespace once: npx wrangler kv namespace create PL_KV

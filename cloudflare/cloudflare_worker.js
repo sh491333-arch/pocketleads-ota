@@ -1,4 +1,4 @@
-/** PocketLeads PRO v10.28.15. Setup, migration and test scope are in START-HERE.md.
+/** PocketLeads PRO v10.28.19. Setup, migration and test scope are in START-HERE.md.
  * Capacity is a target. Measured live concurrency depends on upstream providers and quotas.
  */
 
@@ -849,6 +849,8 @@ function buildEdgeHealthStatus(env) {
     PL_KV: !!(env && env.PL_KV),
     DB_D1: !!(env && env.DB),
     CF_EDGE_SECRET: !!(env && String(env.CF_EDGE_SECRET || "").trim().length >= 8),
+    RESEND_CONFIGURED: !!String(env?.RESEND_API_KEY||"").trim(),
+    RAZORPAY_CHECKOUT: !!commerce16(env||{}).page,
     RAZORPAY_WEBHOOK_SECRET: !!(env && String(env.RAZORPAY_WEBHOOK_SECRET || "").trim().length >= 8),
     FCM_SERVICE_ACCOUNT_JSON: !!(env && String(env.FCM_SERVICE_ACCOUNT_JSON || "").trim().length > 20),
     SUPER_ADMIN_PHONE_ENV: !!(env && String(env.SUPER_ADMIN_PHONE || "").trim()),
@@ -858,11 +860,12 @@ function buildEdgeHealthStatus(env) {
   const warnings = [];
   if (!bindings.PL_KV) warnings.push("PL_KV namespace not bound: edge state falling back to volatile RAM.");
   if (!bindings.CF_EDGE_SECRET) warnings.push("CF_EDGE_SECRET missing or < 8 chars.");
-  if (!bindings.RAZORPAY_WEBHOOK_SECRET) warnings.push("RAZORPAY_WEBHOOK_SECRET not configured.");
+  if (!bindings.RESEND_CONFIGURED) warnings.push("Mail delivery needs the Resend Worker secret.");
+  if (bindings.RAZORPAY_CHECKOUT && !bindings.RAZORPAY_WEBHOOK_SECRET) warnings.push("RAZORPAY_WEBHOOK_SECRET not configured.");
   if (!bindings.SUPER_ADMIN_PHONE_ENV) warnings.push("SUPER_ADMIN_PHONE secret not set (owner login disabled).");
   return {
     status: warnings.length === 0 ? "healthy" : "degraded",
-    version: "10.28.15",
+    version: "10.28.19",
     bindings,
     warnings,
     timestamp: new Date().toISOString()
@@ -1212,7 +1215,7 @@ async function edgeEnrichSingleUrl(rawUrl, env, ctx, phase='', fresh=false) {
   }
 
   const identity=(phase||'legacy')+'|'+normUrl;
-  const req=new Request('https://pocketleads-edge.samimn7890.workers.dev/__domain/v3/'+encodeURIComponent(identity));
+  const req=new Request('https://api.pocketleadspro.com/__domain/v3/'+encodeURIComponent(identity));
   const remember=entry=>{
     if(edgeEnrichRamCache.size>=500)edgeEnrichRamCache.delete(edgeEnrichRamCache.keys().next().value);
     edgeEnrichRamCache.set(identity,entry);
@@ -2180,6 +2183,8 @@ function renderHealthDashboardHtml(r) {
       ${row("PL_KV binding", badge(r.bindings.PL_KV, "Connected", "Not Bound"))}
       ${row("CF_EDGE_SECRET", badge(r.bindings.CF_EDGE_SECRET, "Active", "Missing"))}
       ${row("FCM Phone Push (Firebase)", optBadge(r.bindings.FCM_SERVICE_ACCOUNT_JSON))}
+      ${row("Resend key configured", optBadge(r.bindings.RESEND_CONFIGURED))}
+      ${row("Online checkout configured", optBadge(r.bindings.RAZORPAY_CHECKOUT))}
       ${row("Razorpay Auto-Webhook", optBadge(r.bindings.RAZORPAY_WEBHOOK_SECRET))}
       ${row("Cloudflare D1 Database", optBadge(r.bindings.DB_D1))}
       ${row("Super Admin 6-Digit PIN", optBadge(r.bindings.SUPER_ADMIN_PIN_SET))}
@@ -2424,7 +2429,47 @@ async function getDeviceLockRecordEdge(env, phone10) {
   return normalized;
 }
 
-async function registerStrictDeviceSessionEdge(env, phone10, deviceId, deviceType, deviceLabel, flavor) {
+// The opaque grant delegates access to one live account, device and edition.
+// A signature is not a balance snapshot. Check revocation and current D1 state on use.
+async function grant18(env,phone,dev,edition,nonce){
+  const secret=getConfiguredEdgeSecret(env);
+  if(!secret)throw Error("Missing session signing secret");
+  const tag=await hmacSha256Base64UrlEdge(secret,JSON.stringify(['pl.grant.18',phone,dev,edition,nonce]));
+  return 'st_18.'+nonce+'.'+tag;
+}
+async function valid18(env,phone,dev,token,lock){
+  const entry=sessionEntry15(lock,dev,token);
+  if(!entry)return false;
+  if(!String(token).startsWith('st_18.'))return env.PL_REQUIRE_SIGNED_SESSIONS!=='1';
+  const nonce=token.split('.')[1];
+  return !!nonce && timingSafeEqualEdge(token,await grant18(env,phone,dev,entry.edition||'',nonce));
+}
+function active18(a,env){
+  if(!a?.enabled)return false;
+  const p=JSON.parse(a.profile||'{}');
+  if(/^(inactive|expired|disabled|banned|deleted)$/i.test(p.status||''))return false;
+  if(!p.expiry||/^unlimited$/i.test(p.expiry))return true;
+  if(!/^\d{4}-\d\d-\d\d$/.test(p.expiry))return false;
+  const today=new Intl.DateTimeFormat('sv-SE',{timeZone:env.PL_LICENCE_TIMEZONE||'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+  return today<=p.expiry;
+}
+const lanes18={scrappa:'q18a',serper:'q18b',numberchecker:'q18c'};
+// Distinguish alternatives without returning the Sheet row or provider key ID.
+async function public18(o,env){
+  if(!o||typeof o!=='object')return o;
+  if(Array.isArray(o)){for(const row of o)await public18(row,env);return o;}
+  for(const key of Object.keys(o)){
+    if(/^(debugTrace|diagnostics|backend|workerVersion|apiSheetName|apiRow|upstreamError|apiId|apiKey|apiToken|poolSize|usageLimit|usageCount|providerHint|providerLabel|stack|providerContract|edgeSecret|adminToken)$/i.test(key)){delete o[key];continue;}
+    if(/^(keyRow|apiKeyRow|searchKeyRow)$/i.test(key)){o[key]=Number(o[key])>0?1+parseInt((await hmacSha256HexEdge(getConfiguredEdgeSecret(env),'route18|'+o[key])).slice(0,7),16):0;continue;}
+    if(key==='providerPriority'&&Array.isArray(o[key])){o[key]=o[key].map(x=>lanes18[x]||x);continue;}
+    if(/^(provider|apiProvider|providerMode|engine|operation|message|reason|errorCode|source|primaryProvider|searchProvider)$/i.test(key)&&typeof o[key]==='string')
+      o[key]=o[key].replace(/scrappa|serper|numberchecker/gi,m=>lanes18[m.toLowerCase()]);
+    else if(typeof o[key]==='object'&& !/^(items|results|leads|places|tickets|notifications|reviews|entries19|skipped19)$/.test(key))await public18(o[key],env);
+  }
+  return o;
+}
+
+async function registerStrictDeviceSessionEdge(env, phone10, deviceId, deviceType, deviceLabel, flavor, signed19=false) {
   const clean = normalizeIndianPhone10Edge(phone10);
   if (!clean || !deviceId) return { ok: true, sessionToken: "" };
   const banned = await getBannedRegistryEdge(env);
@@ -2454,7 +2499,8 @@ async function registerStrictDeviceSessionEdge(env, phone10, deviceId, deviceTyp
   }
   const randBytes = new Uint8Array(12);
   crypto.getRandomValues(randBytes);
-  const sessTok = "st_" + Array.from(randBytes).map(b => b.toString(16).padStart(2, "0")).join("");
+  const nonce18=(signed19?'b19-':'')+Array.from(randBytes).map(b => b.toString(16).padStart(2,"0")).join("");
+  const sessTok=await grant18(env,clean,deviceId,dType==='mobile'&&['admin','customer'].includes(flavor)?flavor:'',nonce18);
   const nextEntry = {
     deviceId: String(deviceId).slice(0, 80),
     label: String(deviceLabel || (dType === "mobile" ? "Android Phone" : "Desktop / PC")).slice(0, 40),
@@ -2493,19 +2539,19 @@ async function registerStrictDeviceSessionEdge(env, phone10, deviceId, deviceTyp
 
 async function verifyStrictSessionEdge(env, phone10, deviceId, sessionToken) {
   const clean = normalizeIndianPhone10Edge(phone10);
-  if (!clean) return { ok: true };
+  if (!clean) return {ok:false,reason:'missing_account'};
   const banned = await getBannedRegistryEdge(env);
   if (banned.phones.includes(clean) || (deviceId && banned.devices.includes(deviceId))) {
     return { ok: false, reason: "account_banned", message: "Account or device has been blocked by Admin." };
   }
   const rec = await getDeviceLockRecordEdge(env, clean);
-  if (!rec) return { ok: true };
+  if (!rec) return {ok:false,reason:'session_missing'};
   const all = [].concat(rec.mobile || [], rec.pc || []);
-  if (!all.length) return { ok: true };
+  if (!all.length) return {ok:false,reason:'session_missing'};
   if (!sessionToken) {
     return { ok: false, reason: "session_token_required", message: "Active session token required. Please login again." };
   }
-  const matched = boundSession(rec,deviceId,sessionToken);
+  const matched = await valid18(env,clean,deviceId,sessionToken,rec);
   if (!matched) {
     return { ok: false, reason: "session_kicked", message: "Logged in on another device or reset by Admin. Please login again." };
   }
@@ -2689,13 +2735,203 @@ async function captcha283(request,env,p){
  return x.success===true&&x.action==='trial'&&env.TURNSTILE_HOSTS.split(',').map(v=>v.trim()).includes(x.hostname);
 }
 function window283(k){return 'guard:'+(Math.floor(Date.now()/3600000)+1)*3600+':returns:'+k}
-async function permit283(env,k,dev,a){
+// One manifest per local result-store transaction. Fingerprints only, no raw contacts.
+async function authorizeBatch19(env,k,dev,p,reserve){
+ const ids=p.items19;
+ if(!Array.isArray(ids)||!ids.length||ids.length>4096||
+    ids.some(x=>typeof x!=='string'||!/^[a-f0-9]{24}$/.test(x))||new Set(ids).size!==ids.length||
+    typeof p.run19!=='string'||!/^[a-f0-9]{24}$/.test(p.run19)||
+    typeof p.nonce19!=='string'||!/^[a-f0-9-]{32,36}$/.test(p.nonce19))return null;
+ const secret=getConfiguredEdgeSecret(env);
+ if(!secret)return null;
+ const stamp=await hmacSha256Base64UrlEdge(secret,JSON.stringify(['rows19',k,dev,p.run19,p.nonce19,ids]));
+ const eventId='batch19:'+p.run19+':'+stamp;
+ if(reserve)return {action:'reserve',eventId,qty:ids.length};
+ if(eventId!==p.eventId || !Array.isArray(p.committed19))return null;
+ const indices=p.committed19;
+ if(indices.some(i=>!Number.isInteger(i)||i<0||i>=ids.length)||new Set(indices).size!==indices.length)return null;
+ if(p.saved!==undefined&&p.saved!==indices.length)return null;
+ const prefix19='seen19:'+k+':'+p.run19+':';
+ return {action:'settle',eventId,saved:indices.length,prefix19,unique19:JSON.stringify(indices.map(i=>ids[i]).sort())};
+}
+function engine19(operation){
+ if(['simpleSearch','advancedSearch'].includes(operation))return 'scrappa';
+ if(['maps','places','search'].includes(operation))return 'serper';
+ if(operation==='textSearch')return 'googlemaps';
+ if(['createTask','submitTask','runActor','getTask','pollTask','getRun','getTaskResult','downloadResult','getBalance','balance','validateKey','testKey'].includes(operation))return 'numberchecker';
+ return '';
+}
+async function route19(env,k,dev,id,operation){
+ return id+'.'+await hmacSha256Base64UrlEdge(getConfiguredEdgeSecret(env),JSON.stringify(['permit19',k,dev,id,operation,engine19(operation)]));
+}
+
+function extractPage19(provider,data,payload){
+    function asString(value) {
+        if (value === null || typeof value === 'undefined') return '';
+        if (Array.isArray(value)) {
+            return value.map(v => asString(v)).filter(Boolean).join(', ');
+        }
+        if (typeof value === 'object') {
+            if ('text' in value) return asString(value.text);
+            if ('value' in value) return asString(value.value);
+            if ('name' in value) return asString(value.name);
+            try { return JSON.stringify(value); } catch (e) { return ''; }
+        }
+        return String(value).trim();
+    }
+
+    function hashString(input) {
+        const str = String(input || '');
+        let hash = 0;
+        for (let i = 0; i < str.length; i += 1) {
+            hash = ((hash << 5) - hash) + str.charCodeAt(i);
+            hash |= 0;
+        }
+        return Math.abs(hash).toString(36);
+    }
+
+    function compactText(value) {
+        return String(value || '').toLowerCase().replace(/\s+/g, ' ').trim();
+    }
+
+    function extractItems(payload, dedupeMode) {
+            const out = [];
+            const rawDuplicates = [];
+            const seen = new Set();
+            const placeIdOnly = String(dedupeMode || '').toLowerCase() === 'place_id_only';
+            const add = item => {
+                if (!item || typeof item !== 'object') return;
+                if (placeIdOnly) {
+                    const placeId = compactText(item.place_id || item.placeId || item.placeID || item.googlePlaceId || item.googleMapsPlaceId || '');
+                    if (placeId) {
+                        const key = 'place:' + placeId;
+                        if (seen.has(key)) {
+                            rawDuplicates.push(item);
+                            return;
+                        }
+                        seen.add(key);
+                    }
+                    out.push(item);
+                    return;
+                }
+                const key = compactText([
+                    item.place_id || item.placeId || item.business_id || item.businessId || '',
+                    item.name || item.title || '',
+                    item.full_address || item.address || ''
+                ].join('|')) || hashString(JSON.stringify(item));
+                if (seen.has(key)) {
+                    rawDuplicates.push(item);
+                    return;
+                }
+                seen.add(key);
+                out.push(item);
+            };
+            const push = arr => { if (Array.isArray(arr)) arr.forEach(add); };
+            push(payload && payload.items);
+            push(payload && payload.results);
+            if (payload && payload.data && typeof payload.data === 'object') {
+                push(payload.data.items);
+                push(payload.data.results);
+            }
+            out._rawDuplicates = rawDuplicates;
+            return out;
+        }
+    function extractPlaces(payload) {
+            const out = [];
+            const seen = new Set();
+            const addOne = item => {
+                if (!item || typeof item !== 'object') return;
+                const key = [
+                    item.placeId || item.place_id || item.cid || item.fid || '',
+                    item.title || item.name || '',
+                    item.address || item.formattedAddress || ''
+                ].join('|');
+                const compact = compactText(key) || hashString(asString(item));
+                if (seen.has(compact)) return;
+                seen.add(compact);
+                out.push(item);
+            };
+            const pushArray = arr => {
+                if (Array.isArray(arr)) arr.forEach(addOne);
+            };
+            const pushSingle = obj => {
+                if (obj && typeof obj === 'object' && !Array.isArray(obj)) addOne(obj);
+            };
+            pushArray(payload && payload.places);
+            pushArray(payload && payload.localResults);
+            pushArray(payload && payload.local_results);
+            pushArray(payload && payload.placesResults);
+            pushArray(payload && payload.places_results);
+            pushArray(payload && payload.mapsResults);
+            pushArray(payload && payload.maps_results);
+            pushArray(payload && payload.results);
+            // Serper Maps detail calls can return a single object instead of only a list.
+            pushSingle(payload && payload.place);
+            pushSingle(payload && payload.placeInfo);
+            pushSingle(payload && payload.place_info);
+            pushSingle(payload && payload.result);
+            if (payload && payload.data && typeof payload.data === 'object') {
+                pushArray(payload.data.places);
+                pushArray(payload.data.localResults);
+                pushArray(payload.data.local_results);
+                pushArray(payload.data.places_results);
+                pushArray(payload.data.mapsResults);
+                pushArray(payload.data.maps_results);
+                pushArray(payload.data.results);
+                pushSingle(payload.data.place);
+                pushSingle(payload.data.placeInfo);
+                pushSingle(payload.data.place_info);
+                pushSingle(payload.data.result);
+            }
+            return out;
+        }
+
+    function canonical(place){
+        const row={...place};
+        if(provider==='scrappa'){
+            const phones = place && (place.phone_numbers || place.phoneNumbers || place.phones);
+            const phone = Array.isArray(phones) ? phones.find(Boolean) : (phones || place.phone_number || place.phoneNumber || place.phone || '');
+            if (phone) {
+                row.phone = phone;
+                row.phone_number = phone;
+                row.phoneNumber = phone;
+            }
+            if (place && place.full_address && !row.address) row.address = place.full_address;
+            if (place && place.place_id && !row.placeId) row.placeId = place.place_id;
+            if (place && place.placeId && !row.place_id) row.place_id = place.placeId;
+            if (place && place.review_count != null && row.reviewCount == null) row.reviewCount = place.review_count;
+            if (place && place.rating != null && row.review == null) row.review = place.rating;
+            if (place && place.zip_code && !row.pincode) row.pincode = place.zip_code;
+            if (place && place.current_status && !row.status) row.status = place.current_status;
+            if (place && place.type && !row.category) row.category = place.type;
+            if (place && Array.isArray(place.subtypes) && !row.categories) row.categories = place.subtypes.join(', ');
+            if (place && place.business_id) {
+                
+                row.business_id = place.business_id;
+            }
+
+        }else{
+            if (place && place.title && !row.name) row.name = place.title;
+            if (place && place.name && !row.title) row.title = place.name;
+            if (place && place.ratingCount && !row.reviewCount) row.reviewCount = place.ratingCount;
+            if (place && place.reviewsCount && !row.reviewCount) row.reviewCount = place.reviewsCount;
+
+
+        }
+        return row;
+    }
+    const rows=provider==='scrappa'?extractItems(data,payload?.dedupeMode):extractPlaces(data);
+    return {entries19:rows.map(canonical),skipped19:(rows._rawDuplicates||[]).map(canonical),
+        ll:data.ll,searchParameters:data.searchParameters,parameters:data.parameters};
+}
+
+async function permit283(env,k,dev,a,op19){
  if(!a||!a.enabled||!a.unlimited&&a.balance<1||JSON.parse(a.profile).scraping===false)return jsonResponse({status:'denied'},403);
  const id='probe:'+crypto.randomUUID(),t=Date.now();
  const row=await stmt(env.DB,'SELECT v FROM pl_config WHERE k=?',window283(k)).first();
  if(!a.unlimited&&Number(row?.v||0)>=Number(env.MAX_UNCONFIRMED_RESULTS||2000))return jsonResponse({status:'review',message:'Too many unconfirmed results. Retry next hour or contact support.'},429);
  const hold=await stmt(env.DB,"INSERT INTO pl_events(id,k,device,qty,created,until_ms) SELECT ?,k,?,1,?,? FROM pl_accounts WHERE k=? AND enabled=1 AND (unlimited=1 OR balance>(SELECT COALESCE(SUM(qty),0) FROM pl_events WHERE k=? AND settled IS NULL AND until_ms>?)) AND (SELECT COUNT(*) FROM pl_events WHERE k=? AND settled IS NULL AND until_ms>? AND id LIKE 'probe:%')<16 RETURNING id",id,dev,t,t+90000,k,k,t,k,t).first();
- return hold?jsonResponse({status:'ok',permit:id}):jsonResponse({status:'busy',message:'Insufficient free credit or pending requests'},409);
+ return hold?jsonResponse({status:'ok',permit:op19?await route19(env,k,dev,id,op19):id}):jsonResponse({status:'busy',message:'Insufficient free credit or pending requests'},409);
 }
 async function claim283(env,k,d,id){
  if(!/^probe:[a-f0-9-]{36}$/.test(id))return false;
@@ -2726,8 +2962,8 @@ const CORS_HEADERS = {
 function jsonResponse(obj, status = 200) {
   const payload = Object.assign({}, obj || {}, {
     backend: "PocketLeadsBackend",
-    version: obj?.version || "10.28.15",
-    workerVersion:"10.28.15",
+    version: obj?.version || "10.28.19",
+    workerVersion:"10.28.19",
     edgeAccelerated: true
   });
   return new Response(JSON.stringify(payload), {
@@ -3472,7 +3708,7 @@ function getEffectiveProviderPoolEdge(sess, provider) {
 
 function selectHealthyPoolKeyEdge(sess, provider, excludeRow = 0, excludeApiId = "", gasUrl = "", edgeSecret = "", ctx = null) {
   const isCentral = String((sess && sess.apiMode) || "").toLowerCase() === "central";
-  const rawPool = getEffectiveProviderPoolEdge(sess, provider);
+        const rawPool = getEffectiveProviderPoolEdge(sess, provider);
   const now = Date.now();
   const under80 = [];
   const over80 = [];
@@ -4015,9 +4251,9 @@ async function scaleGuard(env,k,dev,token,settling=false){
   const a=await wallet(env,k);
   if(!a || !dev || !token)return null;
   const ban=await getBannedRegistryEdge(env);
-  if(!settling&&(!a.enabled||ban.phones.includes(a.phone)||ban.devices.includes(dev)))return null;
+  if(!settling&&(!active18(a,env)||ban.phones.includes(a.phone)||ban.devices.includes(dev)))return null;
   const lock=await getDeviceLockRecordEdge(env,a.phone);
-  if(!boundSession(lock,dev,token))return null;
+  if(!await valid18(env,a.phone,dev,token,lock))return null;
   if(!settling)env.verifiedSession={key:k,device:dev,token,rev:lock.__rev||0,account:a};
   return a;
 }
@@ -4041,6 +4277,7 @@ async function archiveSettled(db,now){
   const cutoff=now-30*86400000;
   const result=await db.batch([
     stmt(db,'INSERT INTO pl_receipts(id,k,device,qty,created,settled,saved,debit) SELECT id,k,device,qty,created,settled,saved,debit'+due,cutoff),
+    stmt(db,"DELETE FROM pl_config WHERE k IN (SELECT 'seen19:'||k||':'||substr(id,9,24)||':'||id"+due+")",cutoff),
     stmt(db,'DELETE FROM pl_events WHERE id IN (SELECT id'+due+')',cutoff)
   ]);
   return result[0].meta.changes||0;
@@ -4095,18 +4332,18 @@ async function scheduledFeed(env,gasUrl,edgeSecret,now,load=callAppsScriptBacken
   if(changed)await kvPutJson(env,'fcm_cron_sent_v1',Object.fromEntries(Object.entries(old).filter(([,v])=>now-v<604800000)),604800);
 }
 
-async function scaleCredit(env,k,device,p){
+async function scaleCredit(env,k,device,p,verifiedWallet){
   const db=env.DB, now=Date.now(),id=String(p.eventId||'');
   if(id.startsWith("probe:")||!id||id.length>240)return {status:'invalid'};
   const ttl=now+20*60000;
   if(p.action==='reserve'){
     const qty=p.qty;
     if(!Number.isSafeInteger(qty)||qty<1||qty>50000)return {status:'invalid'};
-    await stmt(db,`INSERT OR IGNORE INTO pl_events(id,k,device,qty,until_ms,created)
+    const inserted=await stmt(db,`INSERT OR IGNORE INTO pl_events(id,k,device,qty,until_ms,created)
       SELECT ?,k,?,?,?,? FROM pl_accounts WHERE k=? AND enabled=1 AND
-      (unlimited=1 OR balance>=?+(SELECT COALESCE(SUM(qty),0) FROM pl_events WHERE k=? AND settled IS NULL AND until_ms>?))`,
-      id,device,qty,ttl,now,k,qty,k,now).run();
-    const e=await stmt(db,'SELECT * FROM pl_events WHERE id=?',id).first();
+      (unlimited=1 OR balance>=?+(SELECT COALESCE(SUM(qty),0) FROM pl_events WHERE k=? AND settled IS NULL AND until_ms>?)) RETURNING *`,
+      id,device,qty,ttl,now,k,qty,k,now).first();
+    const e=inserted||await stmt(db,'SELECT * FROM pl_events WHERE id=?',id).first();
     if(!e){
       if(await stmt(db,'SELECT 1 FROM pl_receipts WHERE id=?',id).first())return {status:'conflict'};
       return {status:'credits_exhausted',message:'Insufficient available credit or another device has reserved it.'};
@@ -4123,16 +4360,25 @@ async function scaleCredit(env,k,device,p){
     return setWallet({status:'ok',account:{},duplicateEvent:true,creditDeducted:0,confirmed:receipt.debit,serverAccounted:true},await wallet(env,k));
   }
   if(e.device!==device||e.k!==k||saved>e.qty)return {status:'conflict'};
-  const account=await wallet(env,k);
+  const account=verifiedWallet||await wallet(env,k);
   const debit=account.unlimited?0:saved;
+  const track=!!p.prefix19 && saved>0;
+  // Keep the overlap check inside the same D1 transaction as the wallet update.
+  const guard=track?` AND NOT EXISTS(SELECT 1 FROM pl_config b, json_each(b.v) j
+      WHERE b.k>=? AND b.k<? AND j.value IN (SELECT value FROM json_each(?)))`:'';
+  const guardArgs=track?[p.prefix19,p.prefix19+'~',p.unique19]:[];
   const results=await db.batch([
     stmt(db,`UPDATE pl_events SET saved=?,debit=?,settled=? WHERE id=? AND k=? AND settled IS NULL AND
       EXISTS(SELECT 1 FROM pl_accounts WHERE k=? AND unlimited=? AND balance>=?
-      AND (?=0 OR ?>? OR balance>=?+(SELECT COALESCE(SUM(qty),0) FROM pl_events WHERE k=? AND settled IS NULL AND until_ms>?)))`,
-      saved,debit,now,id,k,k,account.unlimited,debit,debit,e.until_ms,now,debit,k,now),
+      AND (?=0 OR ?>? OR balance>=?+(SELECT COALESCE(SUM(qty),0) FROM pl_events WHERE k=? AND settled IS NULL AND until_ms>?)))${guard}`,
+      saved,debit,now,id,k,k,account.unlimited,debit,debit,e.until_ms,now,debit,k,now,...guardArgs),
     stmt(db,'SELECT saved,debit,settled FROM pl_events WHERE id=?',id),
-    stmt(db,'SELECT balance,unlimited FROM pl_accounts WHERE k=?',k)
+    stmt(db,'SELECT balance,unlimited FROM pl_accounts WHERE k=?',k),
+    ...(track?[stmt(db,`INSERT OR IGNORE INTO pl_config(k,v)
+       SELECT ?,? FROM pl_events WHERE id=? AND settled IS NOT NULL AND saved=?`,p.prefix19+id,p.unique19,id,saved),
+       stmt(db,'SELECT v FROM pl_config WHERE k=?',p.prefix19+id)]:[])
   ]);
+  if(track&&results[4].results[0]?.v!==p.unique19)return {status:'conflict',message:'Result already saved or receipt changed.'};
   if(results[0].meta.changes&&debit)await stmt(db,'UPDATE pl_config SET v=MAX(0,CAST(v AS INTEGER)-?) WHERE k=?',5*debit,window283(k)).run();
   const done=results[1].results[0],a=results[2].results[0];
   if(!done||done.settled===null||done.saved!==saved)return {status:'conflict',message:'Credit reconciliation required'};
@@ -4369,7 +4615,7 @@ async function commercialAdmin(env,action,p,gasUrl,edgeSecret){
       const sample=scaleOn(env)?await scalePolicy(env):null;
       return jsonResponse({status:'ok',bound:!!db,active:state.active,paused:state.paused,cron:ready,
         lastCron:tick,verifiedAt:state.verifiedAt||0,accounts:state.accounts??null,locked:state.until>now,
-        measured:sample?{reads:sample.totals.observed_reads||0,writes:sample.totals.observed_writes||0,calls:sample.totals.observed_calls||0,plan:sample.plan}:null,estimate:sample?.estimated??null,budget:sample?.budget??null,schemaVersion:'10.28.3',version:'10.28.15'});
+        measured:sample?{reads:sample.totals.observed_reads||0,writes:sample.totals.observed_writes||0,calls:sample.totals.observed_calls||0,plan:sample.plan}:null,estimate:sample?.estimated??null,budget:sample?.budget??null,schemaVersion:'10.28.3',version:'10.28.19'});
     }
     if(!db)return fail('CONNECT_DB');
     if(!env.PL_KV||!edgeSecret||edgeSecret.length<8)return fail('CHECK_EXISTING_BINDINGS');
@@ -4460,6 +4706,11 @@ export default {
       const res=await main281.fetch(request,scoped,ctx);
       if(res?.status===403)localOps285.denied++;
       if(res?.status===429)localOps285.limited++;
+      if(['18','19'].includes(request.headers.get('X-PL-Format')) && new URL(request.url).pathname==='/exec' && /application\/json/i.test(res.headers.get('Content-Type')||'')){
+        const headers=new Headers(res.headers);
+        headers.delete('Content-Length');headers.delete('Content-Encoding');headers.set('Cache-Control','no-store');
+        return Response.json(await public18(await res.json(),scoped),{status:res.status,headers});
+      }
       return res;
     }
     finally{if(scoped.meter?.active)saveObservations(scoped,ctx);}
@@ -4553,6 +4804,48 @@ function liveMeta283(meta){
  if(meta?.channel==='live'){meta.url=meta.zipUrl=meta.proxyZipUrl;delete meta.zipFile;}
  return meta;
 }
+// Only the contact and the checkout state are public. Checkout stays on a fixed origin.
+function commerce16(env){
+  const digits=String(env.SUPPORT_WHATSAPP||'919330165250').replace(/[+ ()-]/g,'');
+  const supportPhone=/^(91)?[6-9]\d{9}$/.test(digits)?'91'+digits.slice(-10):'919330165250';
+  let page='';
+  try{
+    const u=new URL(String(env.RAZORPAY_PLAN_1804_URL||env.RAZORPAY_PAGE||'').trim());
+    if(u.protocol==='https:'&&!u.username&&!u.password&&!u.port&&
+       ['rzp.io','rzp.co.in','pages.razorpay.com','razorpay.com'].includes(u.hostname)&&u.pathname.length>1)page=u.href;
+  }catch(_){}
+  return {supportPhone,page,whatsapp:'https://wa.me/'+supportPhone+'?text='+encodeURIComponent('Hi PocketLeads PRO, I need help with the ₹1,804 plan.')};
+}
+async function sendTransactional16(req,env){
+  const denied=()=>jsonResponse({status:'denied'},403);
+  const secret=getConfiguredEdgeSecret(env);
+  if(req.method!=='POST'||secret.length<8||!timingSafeEqualEdge(req.headers.get('X-PL-Mail-Auth'),secret))return denied();
+  const key=String(env.RESEND_API_KEY||'').trim();
+  if(!key)return jsonResponse({status:'unavailable'},503);
+  const invalid=()=>jsonResponse({status:'invalid'},400);
+  if(Number(req.headers.get('content-length'))>100000)return invalid();
+  let p;
+  try{p=await req.json();}catch(_){return invalid();}
+  const inbox='support@pocketleadspro.com';
+  if(!p||!['welcome','ticket','reply','alert'].includes(p.kind))return invalid();
+  const to=['ticket','alert'].includes(p.kind)?inbox:String(p.to||'').trim().toLowerCase();
+  if(to.length>254||!/^[-a-z0-9._+%]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(to)||
+    typeof p.subject!=='string'||!p.subject.trim()||p.subject.length>240||/[\r\n]/.test(p.subject)||
+    typeof p.text!=='string'||!p.text.trim()||p.text.length>16000||
+    typeof p.event!=='string'||!/^[-a-z0-9_=]{20,96}$/i.test(p.event))return invalid();
+  const body={from:'PocketLeads PRO <'+inbox+'>',reply_to:inbox,to:[to],subject:p.subject,text:p.text};
+  if(p.kind==='welcome'&&typeof p.html==='string'&&p.html.length<=60000)body.html=p.html;
+  const ctrl=new AbortController(),timeout=setTimeout(()=>ctrl.abort(),6000);
+  try{
+    const out=await fetch('https://api.resend.com/emails',{method:'POST',redirect:'error',signal:ctrl.signal,
+      headers:{'Content-Type':'application/json',Authorization:'Bearer '+key,'Idempotency-Key':'pl-'+p.kind+'-'+p.event},
+      body:JSON.stringify(body)});
+    if(out.ok&&(await out.json()).id)return jsonResponse({status:'ok',accepted:true});
+    return jsonResponse({status:'error',reason:'mail_not_accepted'},out.status===429?429:502);
+  }catch(_){return jsonResponse({status:'error',reason:'mail_unavailable'},502);}
+  finally{clearTimeout(timeout);}
+}
+
 const main281={
   async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") {
@@ -4564,15 +4857,17 @@ const main281={
     const gas283=(url,data,timeout)=>callAppsScriptBackend(url,{...data,edgeSecret},timeout);
 
     try {
+      const reqUrl=new URL(request.url);
+      if(reqUrl.pathname==='/internal/mail')return sendTransactional16(request,env);
+      if(['/app-config','/checkout','/support/whatsapp'].includes(reqUrl.pathname)){
+        if(!['GET','HEAD'].includes(request.method))return jsonResponse({status:'invalid'},405);
+        const {supportPhone,page,whatsapp}=commerce16(env);
+        if(reqUrl.pathname==='/app-config')return jsonResponse({supportPhone,priceInr:1804,checkoutReady:!!page,website:'https://pocketleadspro.com'});
+        return new Response(null,{status:302,headers:{Location:reqUrl.pathname==='/checkout'&&page?page:whatsapp,'Cache-Control':'no-store','Referrer-Policy':'no-referrer'}});
+      }
       try{env=await commercialEnv(env);}
       catch(_){return jsonResponse({status:'error',message:'D1 connection unavailable. Check DB binding, quota and Worker logs. Extraction stopped.'},503);}
-      const reqUrl = new URL(request.url);
       if(reqUrl.pathname==='/ping')return Response.json({status:'ok'},{headers:CORS_HEADERS});
-      if(reqUrl.pathname==='/checkout'){
-        const page=String(env.RAZORPAY_PAGE||'');
-        if(!/^https:\/\/(?:rzp\.io|pages\.razorpay\.com|razorpay\.com|rzp\.co\.in)\/[^\s]+$/i.test(page))return new Response('Payment page unavailable. Please contact support.',{status:503});
-        return Response.redirect(page,302);
-      }
       if(reqUrl.pathname==='/trial'){
         if(!/^[\w-]+$/.test(env.TURNSTILE_SITE_KEY||''))return new Response('Trial setup pending',{status:503});
         return new Response("<!doctype html><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>PocketLeads PRO</title><style>body{background:#10182a;color:white;font:16px system-ui;max-width:400px;margin:8vh auto;padding:20px}b{color:#ff933c}input,button{box-sizing:border-box;width:100%;padding:14px;margin:7px 0;border:0;border-radius:10px;font:inherit}button{background:#ff8936;font-weight:bold}</style><b>PocketLeads PRO</b><h1>Claim 1,000 Free Leads</h1><p>7 days \u2022 New accounts only</p><form><input name=\"name\" placeholder=\"Full name\" required minlength=\"2\"><input name=\"email\" placeholder=\"Email for your APK\" type=\"email\" required><input name=\"phone\" placeholder=\"India \u2022 10-digit mobile\" pattern=\"[6-9][0-9]{9}\" inputmode=\"tel\" required><div class=\"cf-turnstile\" data-sitekey=\"SITE_KEY\" data-action=\"trial\"></div><input hidden name=\"otp\" placeholder=\"6-digit OTP\" inputmode=\"numeric\"><button>Send OTP</button></form><p role=\"status\"></p><script src=\"https://challenges.cloudflare.com/turnstile/v0/api.js\" async defer></script><script>\nconst f=document.querySelector('form'),b=f.querySelector('button'),m=document.querySelector('[role=status]');let otpToken='';\nf.onsubmit=async e=>{e.preventDefault(); b.disabled=true;try{const data=Object.fromEntries(new FormData(f));data.action=otpToken?'websiteverifytrial':'websitesignupotp';data.otpToken=otpToken;\nconst r=await (await fetch('/exec',{method:'POST',body:JSON.stringify(data)})).json();m.textContent=r.message||r.status;\nif(r.otpToken){otpToken=r.otpToken;for(const i of f.querySelectorAll('input:not([hidden])'))i.readOnly=true;f.elements.otp.hidden=false;f.elements.otp.required=true;b.textContent='Verify & claim';}else if(r.status==='ok'){f.hidden=true;}else if(!otpToken)window.turnstile?.reset();\n}catch{m.textContent='Please check your connection.'}finally{b.disabled=false}};\n</script>\n".replace('SITE_KEY',env.TURNSTILE_SITE_KEY),{headers:{'content-type':'text/html;charset=utf-8','cache-control':'no-store','X-Frame-Options':'DENY'}});
@@ -4653,7 +4948,14 @@ const main281={
         return handleDirectAppDownloadEdge(request, env, reqUrl);
       }
       const params = await parseIncomingRequest(request);
+      if(['18','19'].includes(request.headers.get('X-PL-Format'))){
+        for(const k of ['provider','apiProvider','operation','op'])if(typeof params[k]==='string')
+          params[k]=params[k].replace(/q18[abc]/gi,m=>({q18a:'scrappa',q18b:'serper',q18c:'numberchecker'})[m.toLowerCase()]);
+        delete params.keyRow;delete params.apiKeyRow;delete params.searchKeyRow;
+        delete params.excludeRows;delete params.excludeRow;delete params.failedApiId;delete params.failedKeyRow;
+      }
       const action = normalizeAction(params.action || params.type || params.mode || "");
+      const v19=request.headers.get('X-PL-Format')==='19'||request.headers.get('X-PL-Ledger')==='19';
       if(action!=='superadminsystemhealth')delete params.ownerOps;
       const normKey = normalizeLicenceKey(params.key || params.licenceKey || params.licenseKey || request.headers.get("X-PL-Phone") || "");
       // v10.26.01: Enforce server-side Edge Rate Limit & Anti-Brute-Force guard
@@ -4671,6 +4973,20 @@ const main281={
       const reqPath = new URL(request.url).pathname.toLowerCase();
       if(scaleOn(env)&&!env.DB) return jsonResponse({status:'error',message:'Missing DB binding'},503);
       const isScale=scaleOn(env),sessToken=String(request.headers.get('X-Session-Token')||params.sessionToken||'');
+      if(!v19 && (sessToken.startsWith('st_18.b19-')||env.PL_REQUIRE_BATCH_19==='1') &&
+        ['scalepermit','providerproxy','scalereserve','reportleadmetrics','beginextraction','getapiconfig'].includes(action)){
+        return jsonResponse({status:'denied',message:'Please update PocketLeads.'},403);
+      }
+      if(v19 && action==='providerproxy'){
+        const op=params.operation,id=String(params.permit||'').split('.')[0];
+        if(!engine19(op)||!/^probe:[0-9a-f-]{36}$/.test(id)||
+          !timingSafeEqualEdge(await route19(env,normKey,deviceId,id,op),String(params.permit)))return jsonResponse({status:'denied'},403);
+        params.provider=engine19(op);
+        params.permit=id;
+      }
+      if(v19 && action==='reportleadmetrics' && params.deductUniqueCredit!==false &&
+        Number(params.creditToDeduct??params.rawUniqueAdded??params.uniqueAdded)>0)
+        return jsonResponse({status:'denied',reason:'batch_required'},403);
       if(action==='sessioncheck286'){
         const phone=normalizeIndianPhone10Edge(normKey);
         if(request.method!=='POST'||!phone||!deviceId||!sessToken||!boundSession(await getDeviceLockRecordEdge(env,phone),deviceId,sessToken))
@@ -4680,7 +4996,7 @@ const main281={
         if(isScale){
           const acct=await wallet(env,normKey);
           if(!acct)return jsonResponse({status:'unavailable'},503);
-          if(!acct.enabled)return jsonResponse({status:'denied',reason:'account_restricted'},403);
+          if(!active18(acct,env))return jsonResponse({status:'denied',reason:'account_restricted'},403);
         }
         if(params.checkAccess===true){
           const owner=getSuperAdminPhoneEdge(env);
@@ -4724,21 +5040,28 @@ const main281={
       if(action==='scaleconfig'){
         if(!isScale)return jsonResponse({status:'ok',active:false});
         const {plan,budget,lanes,parallel,batch,nativeOnly}=await scalePolicy(env);
-        return jsonResponse({status:'ok',active:true,plan,lanes,parallel,batch,nativeOnly});
+        return jsonResponse({status:'ok',active:true,protocol19:true,plan,lanes,parallel,batch,nativeOnly});
       }
       if(action==='scalepermit'){
         if(!isScale)return jsonResponse({status:'unavailable'},503);
         const account=await scaleGuard(env,normKey,deviceId,sessToken);
         if(!account)return jsonResponse({status:'denied',reason:'session_check_required'},403);
         if(!account.unlimited&&account.balance<1)return jsonResponse({status:'credits_exhausted',message:'No available credits.'},403);
-        return permit283(env,normKey,deviceId,account);
+        if(v19&&!engine19(params.operation))return jsonResponse({status:'invalid'},400);
+        return permit283(env,normKey,deviceId,account,v19?params.operation:null);
       }
       if(action==='scalereserve'||action==='scalesettle'){
         if(!isScale)return jsonResponse({status:'error',message:'Ledger unavailable'},503);
         const a=await scaleGuard(env,normKey,deviceId,sessToken,action==='scalesettle');
         if(!a)return jsonResponse({status:'denied',reason:'session_check_required',message:'Check account sync and sign in again.'},403);
         if(action==='scalereserve' && JSON.parse(a.profile).scraping===false)return jsonResponse({status:'denied'},403);
-        const scRes = await scaleCredit(env,normKey,deviceId,{...params,action:action==='scalereserve'?'reserve':'settle'});
+        const reserving=action==='scalereserve';
+        const guarded=!!params.items19||String(params.eventId||'').startsWith('batch19:')||(v19&&reserving);
+        const request19=guarded?await authorizeBatch19(env,normKey,deviceId,params,reserving)
+          :{action:reserving?'reserve':'settle',eventId:params.eventId,qty:params.qty,saved:params.saved};
+        if(!request19)return jsonResponse({status:'invalid',reason:'reservation_required'},400);
+        const scRes = await scaleCredit(env,normKey,deviceId,request19,a);
+        if(guarded&&reserving&&scRes.status==='ok')scRes.eventId=request19.eventId;
         if (action === 'scalesettle' && scRes && scRes.status === 'ok' && !scRes.duplicateEvent && Number(scRes.creditDeducted) > 0) {
           await recordCreditBurn7dKv(env, ctx, normKey, Number(scRes.creditDeducted), normKey);
         }
@@ -4749,7 +5072,7 @@ const main281={
         env.sessionWaitMs=action==='providerproxy'?23000:12000;
         currentWallet=await scaleGuard(env,normKey,deviceId,sessToken);
         if(!currentWallet)return jsonResponse({status:'denied',reason:'session_check_required',message:'Account, device or session unavailable. Refresh and sign in.'},403);
-        if(action==='providerproxy'&&JSON.parse(currentWallet.profile).scraping===false)return jsonResponse({status:'denied'},403);
+        if(['providerproxy','beginextraction','getapiconfig'].includes(action)&&JSON.parse(currentWallet.profile).scraping===false)return jsonResponse({status:'denied'},403);
         if(action==='reportleadmetrics' && params.deductUniqueCredit!==false && Number(params.creditToDeduct??params.rawUniqueAdded??params.uniqueAdded)>0){
           const id='legacy:'+normKey+':'+String(params.eventId||'');
           const qty=Number(params.creditToDeduct??params.rawUniqueAdded??params.uniqueAdded);
@@ -4794,7 +5117,7 @@ const main281={
           const tv = await verifySignedAdminTokenEdge(edgeSecret, enrAdmTok, getSuperAdminPhoneEdge(env), env);
           if (tv && tv.ok) enrAuthed = true;
         }
-        if(!enrAuthed&&isScale)enrAuthed=!!await scaleGuard(env,normKey,deviceId,enrSessTok);
+        if(!enrAuthed&&isScale){const access18=await scaleGuard(env,normKey,deviceId,enrSessTok);enrAuthed=!!access18&&JSON.parse(access18.profile).scraping!==false;}
         if (!isScale&&!enrAuthed && normKey) {
           const sc = await verifyStrictSessionEdge(env, normKey, deviceId, enrSessTok);
           if(sc?.ok && enrSessTok && deviceId && normalizeIndianPhone10Edge(normKey)){
@@ -5464,7 +5787,7 @@ const main281={
               phone10,
               deviceId,
               String(params.deviceType || (String(params.appFlavor || "") ? "mobile" : "pc")),
-              String(params.deviceLabel || ""),params.appFlavor
+              String(params.deviceLabel || ""),params.appFlavor,v19
             );
             if (!devReg.ok) {
               return jsonResponse({ status: "denied", reason: devReg.reason, message: devReg.message }, 403);
@@ -5503,7 +5826,7 @@ const main281={
             phone10,
             deviceId,
             String(params.deviceType || (String(params.appFlavor || "") ? "mobile" : "pc")),
-            String(params.deviceLabel || ""),params.appFlavor
+            String(params.deviceLabel || ""),params.appFlavor,v19
           );
           if (!devReg2.ok) {
             return jsonResponse({ status: "denied", reason: devReg2.reason, message: devReg2.message }, 403);
@@ -5599,7 +5922,7 @@ const main281={
           }
         }
 
-        if (params.failedApiId) {
+        if (params.failedApiId && (sess.engines||[]).some(name=>getEffectiveProviderPoolEdge(sess,name).some(k=>k.id===params.failedApiId))) {
           edgeKeyCooldowns.set(String(params.failedApiId).trim(), Date.now() + 90000);
         }
 
@@ -6043,6 +6366,7 @@ const main281={
         if (isCentralUser && !sess.verifiedD1Profile && (!edgeCentralPools || !edgeCentralPools[provider] || !edgeCentralPools[provider].length)) {
           await ensureEdgePhoneMirror(gasUrl, edgeSecret, ctx, false);
         }
+        if(!Array.isArray(sess.engines)||!sess.engines.includes(provider))return jsonResponse({status:"denied",reason:"unassigned_route"},403);
         const rawPool = getEffectiveProviderPoolEdge(sess, provider);
         const now = Date.now();
         const ready = [];
@@ -6192,6 +6516,10 @@ const main281={
         let counted;
         try {
           counted = trimAndCountProviderResults(provider, params.operation, response.data, cap, params.payload);
+          if(v19 && (provider==='serper'||provider==='scrappa')){
+            counted.data=extractPage19(provider,counted.data,params.payload);
+            counted.count=counted.data.entries19.length;
+          }
           returned283=Math.max(0,Number(counted.count)||0);
         } catch (e) {
           return jsonResponse({
@@ -6735,7 +7063,7 @@ const main281={
       // 5C-2. INSTANT EDGE APP CONFIG (<50ms — Maintenance Mode, Kill-Switches, Trial Credits, Force Update)
       if (action === "getedgeappconfig") {
         const cfg = await getEdgeAppConfigV1(env);
-        return jsonResponse({ status: "ok", config: cfg }, 200);
+        return jsonResponse({ status: "ok", config: {...cfg,supportPhone:commerce16(env).supportPhone} }, 200);
       }
 
       // 5D. ZERO-TRUST SUPER ADMIN EDGE GUARD (HMAC-SHA256 OTP TOKEN + 0ms SWR CACHE)
@@ -7616,7 +7944,7 @@ const main281={
 // ============================================================================
 // v10.25.04 RAZORPAY WEBHOOK HANDLER (₹1,804 Plan • 1,00,000 Credits • 1 Year)
 // Set Cloudflare Worker Secret: RAZORPAY_WEBHOOK_SECRET
-// Webhook URL: https://pocketleads-edge.samimn7890.workers.dev/razorpay-webhook
+// Webhook URL: https://api.pocketleadspro.com/razorpay-webhook
 // ============================================================================
 
 function resolvePrivateDownloadUrlsEdge(env) {
@@ -7628,9 +7956,6 @@ function resolvePrivateDownloadUrlsEdge(env) {
 
 const RAZORPAY_PLANS_PAISE_V1 = {
   180400: { id: "pro_1804", name: "PocketLeads PRO (100K Credits • 1 Year)", priceInr: 1804, credits: 100000 },
-  99900:  { id: "starter_999", name: "PocketLeads Starter (50K Credits • 1 Year)", priceInr: 999, credits: 50000 },
-  299900: { id: "agency_2999", name: "PocketLeads Agency (250K Credits • 1 Year)", priceInr: 2999, credits: 250000 },
-  499900: { id: "enterprise_4999", name: "PocketLeads Enterprise (500K Credits • 1 Year)", priceInr: 4999, credits: 500000 }
 };
 const rzpSeenRamV1 = new Set();
 
@@ -7674,7 +7999,7 @@ async function recordPendingManualFulfillmentEdge(env, gasUrl, edgeSecret, info)
         edgeSecret: edgeSecret,
         key: saPhone,
         phone: saPhone,
-        email: String(info.buyerEmail || "razorpay-alert@pocketleads.pro"),
+        email: String(info.buyerEmail || "support@pocketleadspro.com"),
         subject: "[RAZORPAY MANUAL ALERT] " + String(info.reason || "review") + " • " + String(info.paymentId || ""),
         message: "Captured Razorpay payment needs 2-min manual check: PaymentID=" + String(info.paymentId || "")
           + " | Amount=INR " + (Number(info.amountPaise || 0) / 100).toFixed(2)
@@ -7706,8 +8031,8 @@ async function handleRazorpayWebhookEdge(request, env, ctx, gasUrl, edgeSecret) 
   if (!p || !p.id) return jsonResponse({ status: "ignored" }, 200);
 
   const paymentId = String(p.id).trim();
-  const amountPaise = Math.round(Number(p.amount) || 0);
-  const currency = String(p.currency || "INR").toUpperCase();
+  const amountPaise = Number.isSafeInteger(p.amount)?p.amount:0;
+  const currency = String(p.currency || "").toUpperCase();
   const notes = (p.notes && typeof p.notes === "object") ? p.notes : {};
   const rawPhone = notes.partner_phone || notes.pocketleads_mobile || notes.pocketleads_login_mobile || notes.mobile || notes.phone || p.contact || "";
   const buyerPhone10 = normalizeIndianPhone10Edge(rawPhone);
