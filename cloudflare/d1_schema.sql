@@ -90,3 +90,8 @@ WHEN OLD.settled IS NULL AND NEW.settled IS NOT NULL
 BEGIN
  UPDATE pl_accounts SET balance=balance-NEW.debit,spent=spent+NEW.debit,dirty=1 WHERE k=NEW.k;
 END;
+
+CREATE INDEX IF NOT EXISTS pl_day22 ON pl_events(k,created);
+CREATE TABLE IF NOT EXISTS pl_pay22(id TEXT PRIMARY KEY,k TEXT NOT NULL,phone TEXT NOT NULL,kind TEXT NOT NULL,qty INTEGER NOT NULL,amount INTEGER NOT NULL,created INTEGER NOT NULL,pid TEXT UNIQUE,paid INTEGER,expiry TEXT,claim TEXT,mirrored INTEGER DEFAULT 0,attempt INTEGER DEFAULT 0);
+CREATE INDEX IF NOT EXISTS pl_pay22_due ON pl_pay22(mirrored,attempt,paid);
+CREATE INDEX IF NOT EXISTS pl_pay22_owner ON pl_pay22(k,created);

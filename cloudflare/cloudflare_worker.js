@@ -1,4 +1,4 @@
-/** PocketLeads PRO v10.28.21. Setup, migration and test scope are in START-HERE.md.
+/** PocketLeads PRO v10.28.22 mail hotfix 1. Setup, migration and test scope are in START-HERE.md.
  * Capacity is a target. Measured live concurrency depends on upstream providers and quotas.
  */
 
@@ -850,7 +850,7 @@ function buildEdgeHealthStatus(env) {
     DB_D1: !!(env && env.DB),
     CF_EDGE_SECRET: !!(env && String(env.CF_EDGE_SECRET || "").trim().length >= 8),
     RESEND_CONFIGURED: !!String(env?.RESEND_API_KEY||"").trim(),
-    RAZORPAY_CHECKOUT: !!commerce16(env||{}).page,
+    RAZORPAY_CHECKOUT: ready22(env),
     RAZORPAY_WEBHOOK_SECRET: !!(env && String(env.RAZORPAY_WEBHOOK_SECRET || "").trim().length >= 8),
     FCM_SERVICE_ACCOUNT_JSON: !!(env && String(env.FCM_SERVICE_ACCOUNT_JSON || "").trim().length > 20),
     SUPER_ADMIN_PHONE_ENV: !!(env && String(env.SUPER_ADMIN_PHONE || "").trim()),
@@ -865,7 +865,7 @@ function buildEdgeHealthStatus(env) {
   if (!bindings.SUPER_ADMIN_PHONE_ENV) warnings.push("SUPER_ADMIN_PHONE secret not set (owner login disabled).");
   return {
     status: warnings.length === 0 ? "healthy" : "degraded",
-    version: "10.28.21",
+    version: "10.28.22",
     bindings,
     warnings,
     timestamp: new Date().toISOString()
@@ -2962,8 +2962,8 @@ const CORS_HEADERS = {
 function jsonResponse(obj, status = 200) {
   const payload = Object.assign({}, obj || {}, {
     backend: "PocketLeadsBackend",
-    version: obj?.version || "10.28.21",
-    workerVersion:"10.28.21",
+    version: obj?.version || "10.28.22",
+    workerVersion:"10.28.22",
     edgeAccelerated: true
   });
   return new Response(JSON.stringify(payload), {
@@ -4213,7 +4213,7 @@ async function importWallets(env,users,stamp=Date.now()){
       VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8) ON CONFLICT(k) DO UPDATE SET
       enabled=excluded.enabled,balance=${next},profile=excluded.profile,stamp=excluded.stamp,
       dirty=CASE WHEN spent<>excluded.applied OR ${next}<>excluded.balance OR unlimited<>excluded.unlimited THEN 1 ELSE dirty END
-      WHERE phone=excluded.phone AND excluded.stamp>=stamp AND excluded.applied<=spent
+      WHERE phone=excluded.phone AND (lower(coalesce(json_extract(excluded.profile,'$.status'),'')) IN ('inactive','disabled','suspended','blocked','deleted','banned') OR NOT EXISTS (SELECT 1 FROM pl_pay22 WHERE k=excluded.k AND kind='annual' AND paid IS NOT NULL AND mirrored=0)) AND excluded.stamp>=stamp AND excluded.applied<=spent
       AND (?9>${oldRev} OR (?9=${oldRev} AND ?10=${oldNet}))
       AND ${next} BETWEEN 0 AND 9007199254740991
       AND (profile<>excluded.profile OR enabled<>excluded.enabled OR
@@ -4332,6 +4332,7 @@ async function scheduledFeed(env,gasUrl,edgeSecret,now,load=callAppsScriptBacken
   if(changed)await kvPutJson(env,'fcm_cron_sent_v1',Object.fromEntries(Object.entries(old).filter(([,v])=>now-v<604800000)),604800);
 }
 
+function day22(ms){return Math.floor((ms+19800000)/86400000)*86400000-19800000}
 async function scaleCredit(env,k,device,p,verifiedWallet){
   const db=env.DB, now=Date.now(),id=String(p.eventId||'');
   if(id.startsWith("probe:")||!id||id.length>240)return {status:'invalid'};
@@ -4341,11 +4342,14 @@ async function scaleCredit(env,k,device,p,verifiedWallet){
     if(!Number.isSafeInteger(qty)||qty<1||qty>50000)return {status:'invalid'};
     const inserted=await stmt(db,`INSERT OR IGNORE INTO pl_events(id,k,device,qty,until_ms,created)
       SELECT ?,k,?,?,?,? FROM pl_accounts WHERE k=? AND enabled=1 AND
+      ?+(SELECT coalesce(sum(CASE WHEN settled IS NOT NULL THEN saved WHEN until_ms>? THEN qty ELSE 0 END),0) FROM pl_events WHERE k=? AND created>=? AND created<? AND id NOT LIKE 'probe:%')<=6000 AND
       (unlimited=1 OR balance>=?+(SELECT COALESCE(SUM(qty),0) FROM pl_events WHERE k=? AND settled IS NULL AND until_ms>?)) RETURNING *`,
-      id,device,qty,ttl,now,k,qty,k,now).first();
+      id,device,qty,ttl,now,k,qty,now,k,day22(now),day22(now)+86400000,qty,k,now).first();
     const e=inserted||await stmt(db,'SELECT * FROM pl_events WHERE id=?',id).first();
     if(!e){
       if(await stmt(db,'SELECT 1 FROM pl_receipts WHERE id=?',id).first())return {status:'conflict'};
+      const usage=await stmt(db,"SELECT coalesce(sum(CASE WHEN settled IS NOT NULL THEN saved WHEN until_ms>? THEN qty ELSE 0 END),0) used FROM pl_events WHERE k=? AND created>=? AND id NOT LIKE 'probe:%'",now,k,day22(now)).first();
+      if(usage.used+qty>6000)return {status:'daily_limit',remaining:Math.max(0,6000-usage.used),message:'Daily limit: 6,000 leads. Try a smaller batch or resume after midnight IST.'};
       return {status:'credits_exhausted',message:'Insufficient available credit or another device has reserved it.'};
     }
     if(e.k!==k||e.device!==device||e.qty!==qty||e.settled!==null||e.until_ms<=now)return {status:'conflict'};
@@ -4369,9 +4373,10 @@ async function scaleCredit(env,k,device,p,verifiedWallet){
   const guardArgs=track?[p.prefix19,p.prefix19+'~',p.unique19]:[];
   const results=await db.batch([
     stmt(db,`UPDATE pl_events SET saved=?,debit=?,settled=? WHERE id=? AND k=? AND settled IS NULL AND
+      (?<=until_ms OR ?+(SELECT coalesce(sum(CASE WHEN settled IS NOT NULL THEN saved WHEN until_ms>? THEN qty ELSE 0 END),0) FROM pl_events WHERE k=? AND created>=? AND created<? AND id<>? AND id NOT LIKE 'probe:%')<=6000) AND
       EXISTS(SELECT 1 FROM pl_accounts WHERE k=? AND unlimited=? AND balance>=?
       AND (?=0 OR ?>? OR balance>=?+(SELECT COALESCE(SUM(qty),0) FROM pl_events WHERE k=? AND settled IS NULL AND until_ms>?)))${guard}`,
-      saved,debit,now,id,k,k,account.unlimited,debit,debit,e.until_ms,now,debit,k,now,...guardArgs),
+      saved,debit,now,id,k,now,saved,now,k,day22(e.created),day22(e.created)+86400000,id,k,account.unlimited,debit,debit,e.until_ms,now,debit,k,now,...guardArgs),
     stmt(db,'SELECT saved,debit,settled FROM pl_events WHERE id=?',id),
     stmt(db,'SELECT balance,unlimited FROM pl_accounts WHERE k=?',k),
     ...(track?[stmt(db,`INSERT OR IGNORE INTO pl_config(k,v)
@@ -4451,12 +4456,13 @@ async function scaleRegister(env,id,entry){
   ]);
 }
 async function scalePartners(env,users){
+  await init22(env.DB);
   const now=Date.now();
   for(let i=0;i<users.length;i+=40){
     const group=users.slice(i,i+40);
     await env.DB.batch(group.map(u=>stmt(env.DB,`INSERT INTO pl_partners VALUES(?,?,?,?,?,?)
       ON CONFLICT(phone) DO UPDATE SET parent=excluded.parent,slots=excluded.slots,sold=excluded.sold,creator=excluded.creator,stamp=excluded.stamp
-      WHERE parent<>excluded.parent OR slots<>excluded.slots OR sold<>excluded.sold OR creator<>excluded.creator`,
+      WHERE (parent<>excluded.parent OR slots<>excluded.slots OR sold<>excluded.sold OR creator<>excluded.creator) AND NOT EXISTS(SELECT 1 FROM pl_pay22 WHERE phone=excluded.phone AND kind='slots' AND paid IS NOT NULL AND mirrored=0)`,
       String(u.phone10),String(u.partnerPhone||''),Number(u.partnerTotalSlots||0),Number(u.partnerUsedSlots||0),String(u.createdBy||''),now)));
   }
 }
@@ -4474,7 +4480,13 @@ async function migratePushDevices(env){
 // Easy Setup is disabled in manual uploads. CI injects a short-lived digest, never a CF API credential.
 const setupProof='__PL_INSTALL_DIGEST__';
 const setupUntil=Number('__PL_INSTALL_UNTIL__');
+const paymentDDL22=[
+ 'CREATE TABLE IF NOT EXISTS pl_pay22(id TEXT PRIMARY KEY,k TEXT NOT NULL,phone TEXT NOT NULL,kind TEXT NOT NULL,qty INTEGER NOT NULL,amount INTEGER NOT NULL,created INTEGER NOT NULL,pid TEXT UNIQUE,paid INTEGER,expiry TEXT,claim TEXT,mirrored INTEGER DEFAULT 0,attempt INTEGER DEFAULT 0)',
+ 'CREATE INDEX IF NOT EXISTS pl_pay22_due ON pl_pay22(mirrored,attempt,paid)',
+ 'CREATE INDEX IF NOT EXISTS pl_pay22_owner ON pl_pay22(k,created)'
+];
 const setupDDL=["CREATE TABLE IF NOT EXISTS users (\n  phone10 TEXT PRIMARY KEY,\n  name TEXT DEFAULT '',\n  email TEXT DEFAULT '',\n  role TEXT DEFAULT 'user',\n  status TEXT DEFAULT 'active',\n  credits INTEGER DEFAULT 0,\n  unlimited INTEGER DEFAULT 0,\n  expires_at TEXT DEFAULT '',\n  api_mode TEXT DEFAULT 'central',\n  partner_phone TEXT DEFAULT '',\n  updated_at TEXT DEFAULT CURRENT_TIMESTAMP\n)","CREATE TABLE IF NOT EXISTS credit_ledger (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  phone10 TEXT NOT NULL,\n  delta INTEGER NOT NULL,\n  reason TEXT DEFAULT '',\n  ref_id TEXT DEFAULT '',\n  created_at TEXT DEFAULT CURRENT_TIMESTAMP\n)","CREATE INDEX IF NOT EXISTS idx_credit_ledger_phone ON credit_ledger(phone10, created_at)","CREATE TABLE IF NOT EXISTS partner_slots (\n  partner_phone TEXT PRIMARY KEY,\n  partner_name TEXT DEFAULT '',\n  slots_available INTEGER DEFAULT 0,\n  slots_sold INTEGER DEFAULT 0,\n  updated_at TEXT DEFAULT CURRENT_TIMESTAMP\n)","CREATE TABLE IF NOT EXISTS pending_manual_fulfillment (\n  payment_id TEXT PRIMARY KEY,\n  amount_paise INTEGER NOT NULL,\n  buyer_phone TEXT DEFAULT '',\n  buyer_email TEXT DEFAULT '',\n  reason TEXT NOT NULL,\n  notes_json TEXT DEFAULT '{}',\n  resolved INTEGER DEFAULT 0,\n  created_at TEXT DEFAULT CURRENT_TIMESTAMP\n)","CREATE TABLE IF NOT EXISTS pl_accounts(\n k TEXT PRIMARY KEY, phone TEXT NOT NULL, enabled INTEGER NOT NULL, unlimited INTEGER NOT NULL,\n balance INTEGER NOT NULL CHECK(balance>=0), spent INTEGER NOT NULL DEFAULT 0, applied INTEGER NOT NULL DEFAULT 0,\n stamp INTEGER NOT NULL, profile TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 0, next_sync INTEGER NOT NULL DEFAULT 0)","CREATE INDEX IF NOT EXISTS pl_due ON pl_accounts(dirty,next_sync)","CREATE TABLE IF NOT EXISTS pl_events(\n id TEXT PRIMARY KEY,k TEXT NOT NULL,device TEXT NOT NULL,qty INTEGER NOT NULL,\n until_ms INTEGER NOT NULL,created INTEGER NOT NULL,settled INTEGER,saved INTEGER,debit INTEGER,\n CHECK(qty BETWEEN 0 AND 50000),CHECK(debit BETWEEN 0 AND saved),CHECK(saved BETWEEN 0 AND qty))","CREATE INDEX IF NOT EXISTS pl_window ON pl_events(k,until_ms)","CREATE TABLE IF NOT EXISTS pl_api_cache(id TEXT PRIMARY KEY,expires INTEGER NOT NULL,payload TEXT NOT NULL) WITHOUT ROWID","CREATE INDEX IF NOT EXISTS pl_api_expiry ON pl_api_cache(expires)","CREATE TABLE IF NOT EXISTS pl_devices(k TEXT PRIMARY KEY,rev INTEGER NOT NULL,doc TEXT NOT NULL)","CREATE TABLE IF NOT EXISTS pl_push(id TEXT,kind TEXT,device TEXT,ts INTEGER NOT NULL,PRIMARY KEY(id,kind,device)) WITHOUT ROWID","CREATE TABLE IF NOT EXISTS pl_config(k TEXT PRIMARY KEY,v TEXT NOT NULL)","CREATE TABLE IF NOT EXISTS pl_usage(day TEXT,kind TEXT,n INTEGER NOT NULL,PRIMARY KEY(day,kind)) WITHOUT ROWID","CREATE TABLE IF NOT EXISTS pl_partners(phone TEXT PRIMARY KEY,parent TEXT,slots INTEGER,sold INTEGER,creator TEXT,stamp INTEGER)","CREATE TABLE IF NOT EXISTS pl_push_devices(id TEXT PRIMARY KEY,doc TEXT NOT NULL)","CREATE INDEX IF NOT EXISTS pl_by_date ON pl_events(created)","CREATE INDEX IF NOT EXISTS pl_phone ON pl_accounts(phone)","CREATE TABLE IF NOT EXISTS pl_slots(id TEXT PRIMARY KEY,until_ms INTEGER NOT NULL)","CREATE TABLE IF NOT EXISTS pl_receipts(\n id TEXT PRIMARY KEY,k TEXT NOT NULL,device TEXT NOT NULL,qty INTEGER NOT NULL,\n created INTEGER NOT NULL,settled INTEGER NOT NULL,saved INTEGER NOT NULL,debit INTEGER NOT NULL\n) WITHOUT ROWID","CREATE INDEX IF NOT EXISTS pl_settled_date ON pl_events(settled,id) WHERE settled IS NOT NULL","CREATE TABLE IF NOT EXISTS pl_schedule(singleton INTEGER PRIMARY KEY, rev INTEGER NOT NULL,checked INTEGER NOT NULL,items TEXT NOT NULL)","CREATE TABLE IF NOT EXISTS pl_dispatch(id TEXT PRIMARY KEY, claimed INTEGER NOT NULL,state TEXT NOT NULL) WITHOUT ROWID","CREATE INDEX IF NOT EXISTS pl_dispatch_date ON pl_dispatch(claimed)","CREATE TRIGGER IF NOT EXISTS pl_receipt_guard BEFORE INSERT ON pl_events\nWHEN EXISTS(SELECT 1 FROM pl_receipts WHERE id=NEW.id)\nBEGIN\n SELECT RAISE(IGNORE);\nEND","CREATE TRIGGER IF NOT EXISTS pl_on_settle AFTER UPDATE OF settled ON pl_events\nWHEN OLD.settled IS NULL AND NEW.settled IS NOT NULL\nBEGIN\n UPDATE pl_accounts SET balance=balance-NEW.debit,spent=spent+NEW.debit,dirty=1 WHERE k=NEW.k;\nEND","CREATE TABLE IF NOT EXISTS pl_retired_ids(id TEXT PRIMARY KEY) WITHOUT ROWID;","CREATE INDEX IF NOT EXISTS pl_receipt_age ON pl_receipts(settled,id);","CREATE TRIGGER IF NOT EXISTS pl_retired_guard BEFORE INSERT ON pl_events WHEN EXISTS(SELECT 1 FROM pl_retired_ids WHERE id=NEW.id) BEGIN SELECT RAISE(IGNORE); END;"];
+setupDDL.push('CREATE INDEX IF NOT EXISTS pl_day22 ON pl_events(k,created)',...paymentDDL22);
 async function easyRequest(request,env,gasUrl,edgeSecret){
   if(request.method!=='POST'||!(Date.now()<setupUntil))return jsonResponse({status:'denied'},403);
   const token=request.headers.get('X-PL-Install')||'';
@@ -4595,7 +4607,7 @@ async function minuteTick(db){
   catch(e){if(/no such table: (main\.)?pl_config\b/i.test(String(e)))return 0;throw e;}
 }
 async function ensureCommercialSchema(db){
-  const version='10.28.15';
+  const version='10.28.22';
   const current=await db.prepare("SELECT v FROM pl_config WHERE k='commercial_schema'").first();
   if(current?.v===version)return;
   const old=await db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='pl_open'").first();
@@ -4615,7 +4627,7 @@ async function commercialAdmin(env,action,p,gasUrl,edgeSecret){
       const sample=scaleOn(env)?await scalePolicy(env):null;
       return jsonResponse({status:'ok',bound:!!db,active:state.active,paused:state.paused,cron:ready,
         lastCron:tick,verifiedAt:state.verifiedAt||0,accounts:state.accounts??null,locked:state.until>now,
-        measured:sample?{reads:sample.totals.observed_reads||0,writes:sample.totals.observed_writes||0,calls:sample.totals.observed_calls||0,plan:sample.plan}:null,estimate:sample?.estimated??null,budget:sample?.budget??null,schemaVersion:'10.28.3',version:'10.28.21'});
+        measured:sample?{reads:sample.totals.observed_reads||0,writes:sample.totals.observed_writes||0,calls:sample.totals.observed_calls||0,plan:sample.plan}:null,estimate:sample?.estimated??null,budget:sample?.budget??null,schemaVersion:'10.28.3',version:'10.28.22'});
     }
     if(!db)return fail('CONNECT_DB');
     if(!env.PL_KV||!edgeSecret||edgeSecret.length<8)return fail('CHECK_EXISTING_BINDINGS');
@@ -4806,15 +4818,10 @@ function liveMeta283(meta){
 }
 // Only the contact and the checkout state are public. Checkout stays on a fixed origin.
 function commerce16(env){
-  const digits=String(env.SUPPORT_WHATSAPP||'919330165250').replace(/[+ ()-]/g,'');
-  const supportPhone=/^(91)?[6-9]\d{9}$/.test(digits)?'91'+digits.slice(-10):'919330165250';
-  let page='';
-  try{
-    const u=new URL(String(env.RAZORPAY_PLAN_1804_URL||env.RAZORPAY_PAGE||'').trim());
-    if(u.protocol==='https:'&&!u.username&&!u.password&&!u.port&&
-       ['rzp.io','rzp.co.in','pages.razorpay.com','razorpay.com'].includes(u.hostname)&&u.pathname.length>1)page=u.href;
-  }catch(_){}
-  return {supportPhone,page,whatsapp:'https://wa.me/'+supportPhone+'?text='+encodeURIComponent('Hi PocketLeads PRO, I need help with the ₹1,804 plan.')};
+  const digits=String(env.SUPPORT_WHATSAPP||'918017474811').replace(/[+ ()-]/g,'');
+  const supportPhone=/^(91)?[6-9]\d{9}$/.test(digits)?'91'+digits.slice(-10):'918017474811';
+  const page='';
+  return {supportPhone,page,whatsapp:'https://wa.me/'+supportPhone+'?text='+encodeURIComponent('Hi PocketLeads PRO, I need help with the ₹1,999 plan.')};
 }
 async function sendTransactional16(req,env){
   const denied=()=>jsonResponse({status:'denied'},403);
@@ -4822,35 +4829,44 @@ async function sendTransactional16(req,env){
   if(req.method!=='POST'||secret.length<8||!timingSafeEqualEdge(req.headers.get('X-PL-Mail-Auth'),secret))return denied();
   const key=String(env.RESEND_API_KEY||'').trim();
   if(!key)return jsonResponse({status:'unavailable',reason:'resend_key_missing'},503);
+  if(!/^[!-~]+$/.test(key)||/["']/.test(key)||/^Bearer/i.test(key))
+    return jsonResponse({status:'error',reason:'resend_key_format'},503);
   const invalid=()=>jsonResponse({status:'invalid'},400);
   if(Number(req.headers.get('content-length'))>100000)return invalid();
   let p;
   try{p=await req.json();}catch(_){return invalid();}
   const inbox='support@pocketleadspro.com';
-  if(!p||!['welcome','ticket','reply','alert'].includes(p.kind))return invalid();
+  if(!p||!['welcome','ticket','reply','alert','slots','sold'].includes(p.kind))return invalid();
   const to=['ticket','alert'].includes(p.kind)?inbox:String(p.to||'').trim().toLowerCase();
   if(to.length>254||!/^[-a-z0-9._+%]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(to)||
     typeof p.subject!=='string'||!p.subject.trim()||p.subject.length>240||/[\r\n]/.test(p.subject)||
     typeof p.text!=='string'||!p.text.trim()||p.text.length>16000||
     typeof p.event!=='string'||!/^[-a-z0-9_=]{20,96}$/i.test(p.event))return invalid();
   const body={from:'PocketLeads PRO <'+inbox+'>',reply_to:inbox,to:[to],subject:p.subject,text:p.text};
-  if(p.kind==='welcome'&&typeof p.html==='string'&&p.html.length<=60000)body.html=p.html;
-  const opts={method:'POST',redirect:'error',
-    headers:{'Content-Type':'application/json',Authorization:'Bearer '+key,'Idempotency-Key':'pl-'+p.kind+'-'+p.event},
+  if(['welcome','slots','sold'].includes(p.kind)&&typeof p.html==='string'&&p.html.length>0&&p.html.length<=60000)body.html=p.html;
+  const opts={method:'POST',redirect:'manual',
+    headers:{'Content-Type':'application/json','User-Agent':'PocketLeads-Mail/1.0',Authorization:'Bearer '+key,'Idempotency-Key':'pl-'+p.kind+'-'+p.event},
     body:JSON.stringify(body)};
   for(let n=0;n<2;n++){
     const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),5000);
     let delay=500;
     try{
       const out=await fetch('https://api.resend.com/emails',{...opts,signal:ctrl.signal});
+      // Never forward credentials on a redirect, including on older Workers runtimes.
+      if(out.status>=300&&out.status<400)return jsonResponse({status:'error',reason:'resend_redirect_blocked'},502);
       const data=await out.json().catch(()=>({}));
       if(out.ok&&typeof data?.id==='string'&&data.id)return jsonResponse({status:'ok',accepted:true,id:data.id});
+      if(out.ok)return jsonResponse({status:'error',reason:'resend_missing_id'},502);
       const reason=({400:'resend_invalid_request',401:'resend_key_invalid',403:'resend_sender_or_permission',409:'resend_idempotency_conflict',422:'resend_validation',429:'resend_rate_limited'})[out.status]||'resend_http_'+out.status;
       const retry=out.headers.get('retry-after');
       if(out.status===429)delay=retry===null?1100:Number(retry)*1000;
       if(n||!(out.status===429||out.status>=500)||!Number.isFinite(delay)||delay>2000||delay<0)
         return jsonResponse({status:'error',reason},out.status===429?429:502);
-    }catch(_){if(n)return jsonResponse({status:'error',reason:'resend_unreachable'},502);}
+    }catch(err){
+      const reason=ctrl.signal.aborted?'resend_timeout':err?.name==='TypeError'?'resend_fetch_error':'resend_transport_error';
+      console.warn('mail_dispatch',reason,n+1);
+      if(n)return jsonResponse({status:'error',reason},502);
+    }
     finally{clearTimeout(timer);}
     await new Promise(done=>setTimeout(done,delay));
   }
@@ -4872,7 +4888,7 @@ const main281={
       if(['/app-config','/checkout','/support/whatsapp'].includes(reqUrl.pathname)){
         if(!['GET','HEAD'].includes(request.method))return jsonResponse({status:'invalid'},405);
         const {supportPhone,page,whatsapp}=commerce16(env);
-        if(reqUrl.pathname==='/app-config')return jsonResponse({supportPhone,priceInr:1804,checkoutReady:!!page,website:'https://pocketleadspro.com'});
+        if(reqUrl.pathname==='/app-config')return jsonResponse({supportPhone,priceInr:1999,checkoutReady:ready22(env),website:'https://pocketleadspro.com'});
         return new Response(null,{status:302,headers:{Location:reqUrl.pathname==='/checkout'&&page?page:whatsapp,'Cache-Control':'no-store','Referrer-Policy':'no-referrer'}});
       }
       try{env=await commercialEnv(env);}
@@ -5015,7 +5031,22 @@ const main281={
         }
         return jsonResponse({status:'ok',verified286:true});
       }
-      const protected283=['getsupporttickets','submitticket','partnerdashboard','partnerbuyslots','partnerverifypayment','partnercreatecustomer','partnerrenewcustomer','accountbootstrap','getlicencestatus','check','getnotifications','activate','release','postcodes','otazip'];
+      // OTP-confirmed expired account. No login, session, extraction or partner permission is issued.
+      if(action==='reneworder22'||action==='renewstatus22'){
+        const t=params.expiry;
+        if(!edgeSecret||!scaleOn(env)||env.commercial.state.paused||request.method!=='POST'||!deviceId||
+           !Number.isSafeInteger(t)||t<Date.now()||t>Date.now()+900000||!/^([6-9][0-9]{9})$/.test(normKey)||
+           !constantTimeEqualEdge(String(params.proof||''),await hmacSha256HexEdge(edgeSecret,JSON.stringify(['renew22',normKey,deviceId,t]))))
+          return jsonResponse({status:'denied'},403);
+        const ban=await getBannedRegistryEdge(env);
+        if(ban.phones.includes(normKey)||ban.devices.includes(deviceId))return jsonResponse({status:'denied'},403);
+        if(action==='reneworder22'){
+          const a=await wallet(env,normKey);
+          if(!a||active18(a,env))return jsonResponse({status:'denied',message:'Refresh your account before renewing.'});
+        }
+        return checkout22(env,normKey,{product:'annual',quantity:1,orderId:params.orderId},action==='reneworder22'?'paymentorder22':'paymentstatus22');
+      }
+      const protected283=['paymentorder22','paymentstatus22','getsupporttickets','submitticket','partnerdashboard','partnerbuyslots','partnerverifypayment','partnercreatecustomer','partnerrenewcustomer','accountbootstrap','getlicencestatus','check','getnotifications','activate','release','postcodes','otazip'];
       const gateway=!!edgeSecret&&constantTimeEqualEdge(String(params.edgeSecret||''),edgeSecret);
       if(!gateway){delete params.paymentVerified;delete params.verifiedActor;delete params.verifiedAdmin;}
       if(['websitecreatecustomer','partnerverifypayment'].includes(action)&&!gateway)return jsonResponse({status:'denied'},403);
@@ -5033,6 +5064,12 @@ const main281={
           const r=await asset283(env,path,86400);
           return new Response(r.ok?r.body:null,{status:r.status,headers:{...CORS_HEADERS,'Content-Type':cc==='IN'?'application/json':'application/octet-stream','Cache-Control':'private, max-age=604800'}});
         }
+      }
+      if(['paymirror22','paycheck22','partnerbuyslots','partnerverifypayment','partnerrenewcustomer','razorpayfulfillorder'].includes(action))
+        return jsonResponse({status:'denied',message:'Use the current customer app for purchases or renewals.'},403);
+      if(['paymentorder22','paymentstatus22'].includes(action)){
+        if(request.method!=='POST'||!normKey||params.key!==normKey||env.commercial.state.paused)return jsonResponse({status:'denied'},403);
+        return checkout22(env,normKey,params,action);
       }
       if(['verifyotp','sendotp'].includes(action)&&(!deviceId||deviceId.startsWith('web_signup')||action==='verifyotp'&&!params.otpToken))return jsonResponse({status:'invalid'},400);
       if(action==='websitesignupotp'&&!await captcha283(request,env,params))return jsonResponse({status:'denied',message:'Complete the security check.'},403);
@@ -5603,7 +5640,8 @@ const main281={
           });
         }
         const entry = lookup.entry;
-        if (entry.active === false) {
+        const renewOnly22=params.renew22===true && entry.validityExpired===true && ready22(env) && scaleOn(env) && !env.commercial.state.paused && (entry.active!==false||/^expired$/i.test(entry.licenceStatus||''));
+        if (!renewOnly22 && entry.active === false) {
           return jsonResponse({
             status: "inactive",
             reason: "licence_inactive",
@@ -5611,7 +5649,7 @@ const main281={
             message: "This account is inactive. Please contact admin."
           });
         }
-        if (entry.validityActive === false) {
+        if (!renewOnly22 && entry.validityActive === false) {
           return jsonResponse({
             status: entry.validityExpired ? "expired" : "invalid",
             reason: "licence_expired",
@@ -5728,6 +5766,12 @@ const main281={
             legacyDeviceId: String(params.legacyDeviceId || "")
           }, 25000);
 
+          if(params.renew22===true && resolvedKey===phone10 && ready22(env) && scaleOn(env) &&
+             (actRes?.status==='expired'||actRes?.status==='inactive'&&/^expired$/i.test(actRes.licenceStatus||''))){
+            const expiry=Date.now()+15*60000;
+            const proof=await hmacSha256HexEdge(edgeSecret,JSON.stringify(['renew22',phone10,deviceId,expiry]));
+            return jsonResponse({status:'renew_only',expiry,proof,renewDevice:deviceId});
+          }
           if (actRes && actRes.status === "ok") {
             actRes.key = resolvedKey;
             actRes.licenceKey = resolvedKey;
@@ -7720,6 +7764,7 @@ const main281={
 
       // 5E. FAST PARTNER DASHBOARD SWR EDGE CACHE (RAM + KV)
       if (action === "partnerdashboard") {
+        if(params.force==='1')edgePartnerDashCache.delete(normKey);
         const pPhone = normalizeIndianPhone10Edge(normKey || params.phone || "");
         const forceRefresh = action==="superadmindashboard" || String(params.force || params.fresh || "") === "1" || params.force === true;
         const nowMs = Date.now();
@@ -7770,6 +7815,10 @@ const main281={
         if (createRes && createRes.status === "ok") {
           const pPhone = normalizeIndianPhone10Edge(normKey || params.phone || "");
           const custPhone = normalizeIndianPhone10Edge((createRes.customer && createRes.customer.phone10) || params.customerPhone || params.targetPhone || "");
+          if (pPhone && action==="partnercreatecustomer" && createRes.partnerSlots && env.DB) {
+            const {totalSlots,slotsSold}=createRes.partnerSlots;
+            ctx.waitUntil(stmt(env.DB,"UPDATE pl_partners SET slots=max(slots,?),sold=max(sold,?) WHERE phone=?",totalSlots,slotsSold,pPhone).run().catch(()=>{}));
+          }
           if (pPhone) clearUserEdgeCaches(pPhone);
           if (custPhone) clearUserEdgeCaches(custPhone);
           invalidateDashCaches(env, ctx, pPhone);
@@ -7937,6 +7986,7 @@ const main281={
         await stmt(env.DB,'DELETE FROM pl_dispatch WHERE claimed<?',nowMs-604800000).run().catch(()=>{});
       }
       if(isScaleActive && edgeSecret){
+        if(!env.commercial.state.paused)ctx.waitUntil(drain22(env,gasUrl,edgeSecret).catch(()=>console.warn('Payment mirror retry pending')));
         if(Math.floor(nowMs/60000)%cachedPolicy.syncMinutes===0)await scaleSync(env,gasUrl,edgeSecret).catch(e=>console.warn('Sync retry pending',e.message));
         if(!env.commercial.state.paused&&utcMin%30===0){
           const mirror=await callAppsScriptBackend(gasUrl,{action:'cfEdgePullFullMirror',edgeSecret},20000).catch(()=>null);
@@ -7963,7 +8013,7 @@ const main281={
 
 
 // ============================================================================
-// v10.25.04 RAZORPAY WEBHOOK HANDLER (₹1,804 Plan • 1,00,000 Credits • 1 Year)
+// v10.25.04 RAZORPAY WEBHOOK HANDLER (₹1,999 Plan • 1,00,000 Credits • 1 Year)
 // Set Cloudflare Worker Secret: RAZORPAY_WEBHOOK_SECRET
 // Webhook URL: https://api.pocketleadspro.com/razorpay-webhook
 // ============================================================================
@@ -7974,11 +8024,6 @@ function resolvePrivateDownloadUrlsEdge(env) {
     (gdriveApkId ? ("https://drive.usercontent.google.com/download?id=" + encodeURIComponent(gdriveApkId) + "&export=download&confirm=t") : "");
   return { apkUrl };
 }
-
-const RAZORPAY_PLANS_PAISE_V1 = {
-  180400: { id: "pro_1804", name: "PocketLeads PRO (100K Credits • 1 Year)", priceInr: 1804, credits: 100000 },
-};
-const rzpSeenRamV1 = new Set();
 
 async function verifyRazorpaySigEdge(rawBody, receivedHex, secret) {
   const enc = new TextEncoder();
@@ -7991,200 +8036,110 @@ async function verifyRazorpaySigEdge(rawBody, receivedHex, secret) {
   return diff === 0;
 }
 
-// v10.26.00 VE-02: Persist unmatched/missing-phone captured payments & alert Super Admin immediately
-async function recordPendingManualFulfillmentEdge(env, gasUrl, edgeSecret, info) {
-  try {
-    if (env && env.PL_KV && info && info.paymentId) {
-      await env.PL_KV.put(
-        "pending_manual_fulfillment:" + info.paymentId,
-        JSON.stringify(Object.assign({ at: new Date().toISOString() }, info)),
-        { expirationTtl: 60 * 86400 }
-      );
-    }
-    if (env && env.DB && info && info.paymentId) {
-      await env.DB.prepare(
-        "INSERT OR REPLACE INTO pending_manual_fulfillment (payment_id, amount_paise, buyer_phone, buyer_email, reason, notes_json) VALUES (?, ?, ?, ?, ?, ?)"
-      ).bind(
-        String(info.paymentId),
-        Number(info.amountPaise || 0),
-        String(info.buyerPhone || ""),
-        String(info.buyerEmail || ""),
-        String(info.reason || "manual_review"),
-        JSON.stringify(info.notes || {})
-      ).run();
-    }
-    if (gasUrl && edgeSecret) {
-      const saPhone = getSuperAdminPhoneEdge(env);
-      await callAppsScriptBackend(gasUrl, {
-        action: "submitTicket",
-        edgeSecret: edgeSecret,
-        key: saPhone,
-        phone: saPhone,
-        email: String(info.buyerEmail || "support@pocketleadspro.com"),
-        subject: "[RAZORPAY MANUAL ALERT] " + String(info.reason || "review") + " • " + String(info.paymentId || ""),
-        message: "Captured Razorpay payment needs 2-min manual check: PaymentID=" + String(info.paymentId || "")
-          + " | Amount=INR " + (Number(info.amountPaise || 0) / 100).toFixed(2)
-          + " | Phone=" + String(info.buyerPhone || "MISSING")
-          + " | Email=" + String(info.buyerEmail || "N/A")
-          + " | Reason=" + String(info.reason || "")
-      }, 12000).catch(() => {});
-    }
-  } catch (e) {
-    console.warn("Pending manual fulfillment alert warning:", e && e.message);
+// Checkout 22: the authenticated account, not provider notes or payer contact, owns the order.
+async function init22(db){
+ if(!await db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pl_pay22'").first())await db.batch(paymentDDL22.map(s=>db.prepare(s)));
+}
+function price22(kind,n){
+ if(kind==='annual'&&n===1)return 199900;
+ if(kind==='slots'&&Number.isSafeInteger(n)&&n>=5&&n<=Math.floor(999999999/120000))return n*(n>=10?120000:140000);
+ return 0;
+}
+function ready22(env){
+ return /^rzp_(live|test)_[A-Za-z0-9]+$/.test(env.RAZORPAY_KEY_ID||'')&&!!env.RAZORPAY_KEY_SECRET&&String(env.RAZORPAY_WEBHOOK_SECRET||'').length>=8;
+}
+async function checkout22(env,k,p,action){
+ const db=env.DB;
+ if(!scaleOn(env)||!db||!ready22(env))return jsonResponse({status:'unavailable',message:'Checkout is not configured.'},503);
+ await init22(db);
+ if(action==='paymentstatus22'){
+  const row=await stmt(db,'SELECT paid,mirrored,kind FROM pl_pay22 WHERE id=? AND k=?',String(p.orderId||''),k).first();
+  return jsonResponse(row?{status:'ok',paid:!!row.paid,mirrored:!!row.mirrored,kind:row.kind}:{status:'invalid'});
+ }
+ const kind=p.product,n=p.quantity,amount=price22(kind,n);
+ if(!amount)return jsonResponse({status:'invalid',message:'Select the annual plan or at least five slots.'},400);
+ const a=await wallet(env,k),profile=JSON.parse(a?.profile||'{}');
+ if(!a||a.phone!==k||(!active18(a,env)&&!(kind==='annual'&&/^(active|expired)$/i.test(profile.status)&&/^\d{4}-\d\d-\d\d$/.test(profile.expiry)&&profile.expiry<new Date(Date.now()+19800000).toISOString().slice(0,10)))||kind==='annual'&&a.unlimited)
+  return jsonResponse({status:'denied',message:'Please check account eligibility with support.'},403);
+ // Verify the registered email and partner status before accepting money.
+ const check=await callAppsScriptBackend(env.GAS_BACKEND_URL||DEFAULT_GAS_BACKEND_URL,{action:'paycheck22',key:k,kind,edgeSecret:getConfiguredEdgeSecret(env)},12000);
+ if(check?.status!=='ok')return jsonResponse({status:'unavailable',message:check?.status==='denied'?check.message:'Account check unavailable. No order placed.'});
+ const now=Date.now();
+ const respond=id=>jsonResponse({status:'ok',orderId:id,amount,currency:'INR',checkoutKey:env.RAZORPAY_KEY_ID,product:kind,quantity:n});
+ const prev=await stmt(db,'SELECT id FROM pl_pay22 WHERE k=? AND kind=? AND qty=? AND amount=? AND paid IS NULL AND created>? ORDER BY created DESC LIMIT 1',k,kind,n,amount,now-600000).first();
+ if(prev)return respond(prev.id);
+ const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),12000);
+ try{
+  const r=await fetch('https://api.razorpay.com/v1/orders',{method:'POST',redirect:'manual',signal:ctrl.signal,
+    headers:{Authorization:'Basic '+btoa(env.RAZORPAY_KEY_ID+':'+env.RAZORPAY_KEY_SECRET),'Content-Type':'application/json'},
+    body:JSON.stringify({amount,currency:'INR',receipt:'pl22'+crypto.randomUUID().replace(/-/g,''),partial_payment:false})});
+  const o=await r.json();
+  if(!r.ok||!/^order_[a-zA-Z0-9]+$/.test(o.id)||o.amount!==amount||o.currency!=='INR'||o.status!=='created')throw Error();
+  await stmt(db,'INSERT INTO pl_pay22(id,k,phone,kind,qty,amount,created) VALUES(?,?,?,?,?,?,?)',o.id,k,a.phone,kind,n,amount,now).run();
+  return respond(o.id);
+ }catch{return jsonResponse({status:'error',message:'Could not create checkout. No payment requested.'},502)}
+ finally{clearTimeout(timer)}
+}
+async function handleRazorpayWebhookEdge(request,env,ctx,gasUrl,edgeSecret){
+ const sec=String(env.RAZORPAY_WEBHOOK_SECRET||''),db=env.DB;
+ if(sec.length<8||!db||!scaleOn(env))return jsonResponse({status:'unavailable'},503);
+ const raw=await request.text(),sig=request.headers.get('x-razorpay-signature')||'';
+ if(!/^[a-f0-9]{64}$/i.test(sig)||!await verifyRazorpaySigEdge(raw,sig,sec))return jsonResponse({status:'denied'},401);
+ let b;try{b=JSON.parse(raw)}catch{return jsonResponse({status:'invalid'},400)}
+ if(!['payment.captured','order.paid'].includes(b?.event))return jsonResponse({status:'ignored'});
+ const p=b.payload?.payment?.entity,o=b.payload?.order?.entity;
+ if(!p||p.status!=='captured'||p.captured!==true||!/^pay_[A-Za-z0-9]+$/.test(p.id)||!/^order_[a-zA-Z0-9]+$/.test(p.order_id)||p.currency!=='INR'||p.amount_refunded>0||
+  (b.event==='order.paid'&&(!o||o.id!==p.order_id||o.status!=='paid'||o.amount!==p.amount||o.currency!=='INR'||o.amount_paid!==p.amount)))return jsonResponse({status:'ignored'});
+ await init22(db);
+ const row=await stmt(db,'SELECT * FROM pl_pay22 WHERE id=?',p.order_id).first();
+ if(!row)return jsonResponse({status:'unrelated_order'});
+ if(p.amount!==row.amount||p.amount!==price22(row.kind,row.qty))return jsonResponse({status:'mismatch'},409);
+ if(row.paid)return jsonResponse({status:row.pid===p.id?'duplicate':'review'},row.pid===p.id?200:409);
+ const now=Date.now(),token=crypto.randomUUID(),annual=row.kind==='annual',today=new Date(now+19800000).toISOString().slice(0,10);
+ // The claim token only matches the winner of the guarded UPDATE. D1 batch is atomic.
+ const match="EXISTS (SELECT 1 FROM pl_pay22 WHERE id=? AND claim=?)";
+ const ops=[
+ stmt(db,'UPDATE pl_pay22 SET pid=?,paid=?,claim=? WHERE id=? AND paid IS NULL AND EXISTS(SELECT 1 FROM pl_accounts WHERE k=? AND phone=?)',p.id,now,token,row.id,row.k,row.phone),
+ annual?stmt(db,`UPDATE pl_accounts SET balance=balance+100000,dirty=1,next_sync=0,stamp=max(stamp,?),
+ enabled=CASE WHEN lower(coalesce(json_extract(profile,'$.status'),'')) IN ('active','expired') THEN 1 ELSE enabled END,
+ profile=json_set(profile,'$.plan','PocketLeads PRO 1 year','$.expiry',date(max(?,coalesce(date(json_extract(profile,'$.expiry')),?)),'+365 days'),
+ '$.status',CASE WHEN lower(json_extract(profile,'$.status'))='expired' THEN 'active' ELSE json_extract(profile,'$.status') END)
+ WHERE k=? AND phone=? AND ${match}`,now,today,today,row.k,row.phone,row.id,token):
+ stmt(db,`INSERT INTO pl_partners(phone,parent,slots,sold,creator,stamp) SELECT ?,'',?,0,'checkout',? WHERE ${match}
+ ON CONFLICT(phone) DO UPDATE SET slots=coalesce(slots,0)+excluded.slots,stamp=excluded.stamp`,row.phone,row.qty,now,row.id,token),
+ stmt(db,"UPDATE pl_pay22 SET expiry=(SELECT json_extract(profile,'$.expiry') FROM pl_accounts WHERE k=?) WHERE id=? AND claim=?",row.k,row.id,token),
+ stmt(db,"SELECT pid FROM pl_pay22 WHERE id=?",row.id)];
+ const result=await db.batch(ops);
+ if(result[3].results[0]?.pid!==p.id)return jsonResponse({status:'review'},503);
+ if(result[0].meta.changes>0){
+  clearUserEdgeCaches(row.phone);
+  ctx.waitUntil(drain22(env,gasUrl,edgeSecret).catch(()=>console.warn('Payment sync queued')));
+  ctx.waitUntil(dispatchSilentSyncPushEdge(env,[row.phone],'payment').catch(()=>{}));
+ }
+ return jsonResponse({status:'ok'});
+}
+async function drain22(env,url,secret){
+ if(!env.DB||!secret||!env.RAZORPAY_WEBHOOK_SECRET)return;
+ const db=env.DB,now=Date.now();
+ await init22(db);
+ const jobs=(await stmt(db,`UPDATE pl_pay22 SET attempt=? WHERE id IN
+ (SELECT id FROM pl_pay22 WHERE mirrored=0 AND paid IS NOT NULL AND attempt<=? ORDER BY paid LIMIT 8) RETURNING *`,now+120000,now).all()).results;
+ if(!jobs.length)return;
+ const payload=JSON.stringify(jobs.map(({id,k,pid,kind,qty,amount,paid,expiry})=>({id,k,pid,kind,qty,amount,paid,expiry})));
+ const res=await callAppsScriptBackend(url,{action:'paymirror22',edgeSecret:secret,payload,proof:await hmacSha256HexEdge(secret,'mirror22:'+payload)},32000);
+ if(res?.status==='ok'&&Array.isArray(res.done)){
+  const done=jobs.filter(j=>res.done.includes(j.id));
+  if(done.length){
+   await db.batch(done.map(j=>stmt(db,'UPDATE pl_pay22 SET mirrored=1 WHERE id=? AND pid=?',j.id,j.pid)));
+   for(const j of done){
+    clearUserEdgeCaches(j.k);edgePartnerDashCache.delete(j.k);
+    if(env.PL_KV)await env.PL_KV.delete('partner_dash_'+j.k).catch(()=>{});
+   }
+   await scaleSync(env,url,secret);
   }
+ }
 }
 
-async function handleRazorpayWebhookEdge(request, env, ctx, gasUrl, edgeSecret) {
-  const secret = String((env && env.RAZORPAY_WEBHOOK_SECRET) || "").trim();
-  if (!secret) return jsonResponse({ status: "error", message: "RAZORPAY_WEBHOOK_SECRET not set" }, 500);
-
-  const rawBody = await request.text();
-  const sig = String(request.headers.get("x-razorpay-signature") || "").trim();
-  if (!sig || !(await verifyRazorpaySigEdge(rawBody, sig, secret))) {
-    return jsonResponse({ status: "denied", message: "Invalid Razorpay signature" }, 401);
-  }
-
-  let ev;
-  try { ev = JSON.parse(rawBody); } catch (_) { return jsonResponse({ status: "bad_request" }, 400); }
-  if (!ev || ev.event !== "payment.captured") return jsonResponse({ status: "ignored" }, 200);
-
-  const p = ev.payload && ev.payload.payment && ev.payload.payment.entity;
-  if (!p || !p.id) return jsonResponse({ status: "ignored" }, 200);
-
-  const paymentId = String(p.id).trim();
-  const amountPaise = Number.isSafeInteger(p.amount)?p.amount:0;
-  const currency = String(p.currency || "").toUpperCase();
-  const notes = (p.notes && typeof p.notes === "object") ? p.notes : {};
-  const rawPhone = notes.partner_phone || notes.pocketleads_mobile || notes.pocketleads_login_mobile || notes.mobile || notes.phone || p.contact || "";
-  const buyerPhone10 = normalizeIndianPhone10Edge(rawPhone);
-  const buyerEmail = String(notes.email || p.email || "").trim().toLowerCase();
-  const buyerName = String(notes.name || notes.full_name || (buyerEmail ? buyerEmail.split("@")[0] : "Customer")).trim();
-  const orderType = String(notes.order_type || notes.type || "").trim().toLowerCase();
-  const partnerSlotsRequested = Math.max(0, parseInt(notes.slots || notes.partner_slots || "0", 10) || 0);
-  const isPartnerSlotOrder = orderType === "partner_slots" || partnerSlotsRequested > 0;
-
-  if (currency !== "INR") {
-    return jsonResponse({ status: "ignored", reason: "non_inr_currency", currency }, 200);
-  }
-
-  // v10.26.10 SECURITY: Strict server-side plan map ONLY (never trust client-supplied notes.credits!)
-  const plan = (!isPartnerSlotOrder && RAZORPAY_PLANS_PAISE_V1[amountPaise]) ? RAZORPAY_PLANS_PAISE_V1[amountPaise] : null;
-
-  if (!isPartnerSlotOrder && !plan) {
-    if (ctx && typeof ctx.waitUntil === "function") {
-      ctx.waitUntil(recordPendingManualFulfillmentEdge(env, gasUrl, edgeSecret, {
-        paymentId, amountPaise, buyerPhone: buyerPhone10, buyerEmail, reason: "unmatched_amount", notes
-      }));
-    }
-    return jsonResponse({ status: "queued_manual_review", reason: "unmatched_amount", amountPaise, paymentId }, 200);
-  }
-
-  const kvKey = "rzp_paid_" + paymentId;
-  if (rzpSeenRamV1.has(paymentId)) return jsonResponse({ status: "ok", duplicate: true }, 200);
-  if (env && env.PL_KV) {
-    try {
-      if (await env.PL_KV.get(kvKey)) { rzpSeenRamV1.add(paymentId); return jsonResponse({ status: "ok", duplicate: true }, 200); }
-    } catch (_) {}
-  }
-  rzpSeenRamV1.add(paymentId);
-
-  if (!buyerPhone10) {
-    rzpSeenRamV1.delete(paymentId);
-    if (ctx && typeof ctx.waitUntil === "function") {
-      ctx.waitUntil(recordPendingManualFulfillmentEdge(env, gasUrl, edgeSecret, {
-        paymentId, amountPaise, buyerPhone: "", buyerEmail, reason: "missing_buyer_phone", notes
-      }));
-    }
-    return jsonResponse({ status: "queued_manual_review", reason: "missing_buyer_phone", paymentId }, 200);
-  }
-  if (!edgeSecret) {
-    rzpSeenRamV1.delete(paymentId);
-    return jsonResponse({ status: "error", reason: "edge_secret_not_configured", paymentId }, 500);
-  }
-
-  try {
-    // v10.26.00 WG-02: Auto-credit Partner Slots immediately via Razorpay webhook
-    const lockKey = "rzp_lock_" + paymentId;
-    if (env && env.PL_KV) {
-      if (await env.PL_KV.get(lockKey)) return jsonResponse({ status: "ok", duplicate: true, inFlight: true }, 200);
-      await env.PL_KV.put(lockKey, "1", { expirationTtl: 120 });
-    }
-    if (isPartnerSlotOrder) {
-      // Exact wholesale plan map shared with the Sheet and partner order UI (paise).
-      const maxPaidSlots = ({602000:5,1204000:10,2408000:20})[amountPaise];
-      if (!Number.isSafeInteger(amountPaise)||!maxPaidSlots||(partnerSlotsRequested>0&&partnerSlotsRequested!==maxPaidSlots)) {
-        rzpSeenRamV1.delete(paymentId);
-        if (env && env.PL_KV) { try { await env.PL_KV.delete(lockKey); } catch (_) {} }
-        if (ctx && typeof ctx.waitUntil === "function") {
-          ctx.waitUntil(recordPendingManualFulfillmentEdge(env, gasUrl, edgeSecret, {
-            paymentId, amountPaise, buyerPhone: buyerPhone10, buyerEmail, reason: "partner_slot_amount_mismatch", notes
-          }));
-        }
-        return jsonResponse({ status: "queued_manual_review", reason: "partner_slot_amount_mismatch", paymentId }, 200);
-      }
-      const slotsToCredit = partnerSlotsRequested > 0 ? partnerSlotsRequested : maxPaidSlots;
-      const saPhone = getSuperAdminPhoneEdge(env);
-      const partnerRes = await callAppsScriptBackend(gasUrl, {
-        action: "superAdminGrantPartnerSlots",
-        edgeSecret: edgeSecret,
-        adminPhone: saPhone,
-        partnerPhone: buyerPhone10,
-        partnerName: buyerName,
-        slots: slotsToCredit,
-        paymentId: paymentId,
-        amountInr: Math.round(amountPaise / 100),
-        source: "razorpay_webhook"
-      }, 25000);
-      if (partnerRes && partnerRes.status === "ok") {
-        if (env && env.PL_KV) {
-          await env.PL_KV.put(kvKey, JSON.stringify({ at: new Date().toISOString(), amountPaise, orderType: "partner_slots", slots: slotsToCredit }), { expirationTtl: 30 * 86400 });
-        }
-        return jsonResponse({ status: "ok", fulfilled: true, orderType: "partner_slots", slotsAdded: slotsToCredit, paymentId }, 200);
-      }
-      rzpSeenRamV1.delete(paymentId);
-      return jsonResponse({ status: "error", reason: "partner_slot_fulfillment_failed", message: (partnerRes && partnerRes.message) || "Backend rejected partner slots", paymentId }, 502);
-    }
-
-    const fulfillRes = await callAppsScriptBackend(gasUrl, {
-      action: "razorpayFulfillOrder",
-      edgeSecret: edgeSecret,
-      paymentId: paymentId,
-      orderId: String(p.order_id || ""),
-      buyerName: buyerName,
-      buyerEmail: buyerEmail,
-      buyerPhone10: buyerPhone10,
-      planName: plan.name,
-      amountInr: plan.priceInr,
-      credits: plan.credits,
-      paymentMethod: String(p.method || "ONLINE").toUpperCase()
-    }, 25000);
-
-    if (fulfillRes && fulfillRes.status === "ok") {
-      if (env && env.PL_KV) {
-        await env.PL_KV.put(kvKey, JSON.stringify({ at: new Date().toISOString(), amountPaise, invoiceNo: fulfillRes.invoiceNo || "" }), { expirationTtl: 30 * 86400 });
-      }
-      edgeLiveCredits.delete(buyerPhone10);
-      for (const sk of Array.from(edgeSessions.keys())) {
-        if (sk === buyerPhone10 || sk.startsWith(buyerPhone10 + "|")) edgeSessions.delete(sk);
-      }
-      for (const bk of Array.from(edgeBootstrapCache.keys())) {
-        if (bk === buyerPhone10 || bk.startsWith(buyerPhone10 + "|")) edgeBootstrapCache.delete(bk);
-      }
-      return jsonResponse({ status: "ok", fulfilled: true, duplicate: !!fulfillRes.duplicate, paymentId, invoiceNo: fulfillRes.invoiceNo || "" }, 200);
-    }
-
-    // Fulfillment failed -> release lock & return 502 so Razorpay automatically retries!
-    rzpSeenRamV1.delete(paymentId);
-    return jsonResponse({ status: "error", reason: "fulfillment_failed", message: (fulfillRes && fulfillRes.message) || "Backend rejected fulfillment", paymentId }, 502);
-  } catch (e) {
-    rzpSeenRamV1.delete(paymentId);
-    console.error("Razorpay fulfill error:", e);
-    return jsonResponse({ status: "error", reason: "fulfillment_exception", message: String((e && e.message) || e), paymentId }, 503);
-  }
-}
-
-
-// ============================================================================
 // Android package download.
 async function handleDirectAppDownloadEdge(request, env, reqUrl) {
   // Serve only the APK pinned to the approved live metadata. Never forward a warning page.

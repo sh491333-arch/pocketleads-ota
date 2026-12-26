@@ -27,3 +27,7 @@ crons = ["* * * * *"]
 #    npx wrangler secret put FCM_SERVICE_ACCOUNT_JSON
 #    npx wrangler secret put SUPER_ADMIN_PHONE        # e.g. 9330165250
 #    npx wrangler secret put SUPER_ADMIN_PIN          # optional 6-digit PIN for high-risk Admin actions
+
+# npx wrangler secret put RAZORPAY_KEY_ID
+# npx wrangler secret put RAZORPAY_KEY_SECRET
+# npx wrangler secret put RESEND_API_KEY
