@@ -410,6 +410,7 @@ jobs:
               data['betaRunId']=tested['betaRunId']
           else:
               data['adminSha256']=hashlib.sha256(Path('PocketLeads-Admin-Beta.apk').read_bytes()).hexdigest()
+              data['adminBytes']=Path('PocketLeads-Admin-Beta.apk').stat().st_size
               data['betaRunId']=os.environ['GITHUB_RUN_ID']
           data['qc'].update(releaseKeystoreSigned=True,firebaseGoogleServices=True,customerAssetsChecked=True)
           m.write_text(json.dumps(data,indent=2))
@@ -444,6 +445,26 @@ jobs:
             PocketLeads-Admin-Beta.apk
 
             SHA256SUMS.txt
+
+      - name: Publish verified Admin Beta APK for in-app Beta updates
+        if: ${{ (github.event.inputs.ota_channel || 'beta') == 'beta' && github.event.inputs.promote_beta_to_live != 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote origin "refs/heads/$GITHUB_REF_NAME" | cut -f1)" = "$GITHUB_SHA"
+          admin_sha=$(sha256sum PocketLeads-Admin-Beta.apk | cut -d' ' -f1)
+          tag="beta-$admin_sha"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" PocketLeads-Admin-Beta.apk --target "$GITHUB_SHA" --prerelease --latest=false --title "Admin Beta $(jq -r .version ota-version-beta.json)" --notes "Verified Admin Beta APK for in-app update"
+          else
+            gh release upload "$tag" PocketLeads-Admin-Beta.apk --clobber
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" |
+            jq -e --arg tag "$tag" --argjson size "$(stat -c %s PocketLeads-Admin-Beta.apk)" '
+              .tag_name == $tag and .draft == false and .prerelease == true and
+              ([.assets[] | select(.name=="PocketLeads-Admin-Beta.apk" and .state=="uploaded" and .id>0 and .size==$size)] | length == 1)
+            ' >/dev/null
 
       - name: Verify versioned APK before changing Live
         if: ${{ (github.event.inputs.ota_channel || 'beta') != 'beta' || github.event.inputs.promote_beta_to_live == true || github.event.inputs.promote_beta_to_live == 'true' }}
