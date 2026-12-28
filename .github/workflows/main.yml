@@ -371,9 +371,7 @@ jobs:
           CERTCHECK
             manifest=$("$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest print "$package")
             if grep -Eq 'android[.]permission[.](INSTALL_PACKAGES|DELETE_PACKAGES|REQUEST_DELETE_PACKAGES)"' <<< "$manifest"; then exit 1; fi
-            if [[ "$package" != "PocketLeads-Admin-Beta.apk" ]]; then
-              grep -Fq 'android.permission.REQUEST_INSTALL_PACKAGES' <<< "$manifest" || exit 1
-            elif grep -Fq 'android.permission.REQUEST_INSTALL_PACKAGES' <<< "$manifest"; then exit 1; fi
+            grep -Fq 'android.permission.REQUEST_INSTALL_PACKAGES' <<< "$manifest" || exit 1
           done
           sha256sum "${packages[@]}" > SHA256SUMS.txt
           echo "Signing certificate SHA-256 $PL_SIGNER_SHA256" >> "$GITHUB_STEP_SUMMARY"
